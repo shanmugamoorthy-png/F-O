@@ -35,9 +35,40 @@ def db():
     return sqlite3.connect(DB, check_same_thread=False)
 
 
-def send_telegram(text):
+_TG = {"on": None}
+
+
+def tg_on():
+    """Telegram alerts switch (saved in the database, so it survives restarts). Default: on."""
+    if _TG["on"] is None:
+        try:
+            with LOCK:
+                c = db()
+                c.execute("CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT, at REAL)")
+                r = c.execute("SELECT v FROM kv WHERE k='tg_on'").fetchone()
+                c.close()
+            _TG["on"] = not (r and r[0] == "0")
+        except Exception:
+            return True
+    return _TG["on"]
+
+
+def tg_set(on):
+    _TG["on"] = bool(on)
+    with LOCK:
+        c = db()
+        c.execute("CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT, at REAL)")
+        c.execute("INSERT OR REPLACE INTO kv VALUES('tg_on', ?, ?)", ("1" if on else "0", time.time()))
+        c.commit()
+        c.close()
+
+
+def send_telegram(text, force=False):
+    """force=True: sent even when the alerts switch is off (test message, token problems)."""
     if not (TG_TOKEN and TG_CHAT_ID):
         return False, "TG_TOKEN / TG_CHAT_ID not set in Render"
+    if not force and not tg_on():
+        return False, "Telegram alerts are switched off"
     try:
         r = requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
                           data={"chat_id": TG_CHAT_ID, "text": text}, timeout=20)
@@ -140,7 +171,7 @@ def token_refresh(force=False):
             if ts_.get("warned") != f"{now:%Y-%m-%d}":
                 ts_["warned"] = f"{now:%Y-%m-%d}"
                 send_telegram("F-O: automatic Dhan token update did not work. " + ts_["msg"][:200]
-                              + "\nPlease set DHAN_ACCESS_TOKEN by hand today.")
+                              + "\nPlease set DHAN_ACCESS_TOKEN by hand today.", force=True)
         except Exception:
             pass
 
@@ -1460,11 +1491,19 @@ def settings_tab():
                     f"high/low/volume {b[0]:,} stock-days (latest {b[1]}). Sector list: {len(sm)} stocks.")
     except Exception as e:
         st.caption(f"Data check failed: {e}")
+    cur = tg_on()
+    new = st.toggle("Telegram alerts", value=cur, key="tg_switch",
+                    help="Off: no Telegram messages for intraday alerts, results, the weekly list or the monthly list. "
+                         "Paper trades are still recorded on this page. Token problems are always sent.")
+    if new != cur:
+        tg_set(new)
+        st.toast("Telegram alerts switched " + ("on" if new else "off"))
+    st.caption("Telegram alerts are " + ("ON." if new else "OFF: trades are still recorded here, only the messages stop."))
     st.caption("Daily routine (automatic): 08:45 top up history and train; 10:20-14:40 scan; 15:31 close intraday trades; "
                "15:45 save the day; Friday 15:50 close last week's list and make the new one. " + ("The Dhan token updates itself (PIN + TOTP). " if AUTO_TOKEN else "Keep DHAN_ACCESS_TOKEN fresh every morning. ") + (token_state()["msg"] or ""))
     b1, b2, b3 = st.columns(3)
     if b1.button("Send test Telegram", use_container_width=True):
-        ok, info = send_telegram("Test from F&O price-model alerts: Telegram works.")
+        ok, info = send_telegram("Test from F&O price-model alerts: Telegram works.", force=True)
         if ok:
             st.success("Test sent")
         else:
