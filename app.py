@@ -18,6 +18,11 @@ IST = ZoneInfo("Asia/Kolkata")
 BASE = "https://api.dhan.co/v2"
 CID = os.getenv("DHAN_CLIENT_ID")
 TOKEN = os.getenv("DHAN_ACCESS_TOKEN")
+# Automatic daily token: set DHAN_PIN (6-digit Dhan PIN) and DHAN_TOTP_SECRET (the TOTP setup key) in Render.
+DHAN_PIN = os.environ.get("DHAN_PIN", "").strip()
+DHAN_TOTP_SECRET = os.environ.get("DHAN_TOTP_SECRET", "").replace(" ", "").strip()
+AUTO_TOKEN = bool(CID and DHAN_PIN and DHAN_TOTP_SECRET)
+HAVE_TOKEN = bool(TOKEN or AUTO_TOKEN)
 DB = os.getenv("DB_PATH", "fno.db")
 TG_TOKEN = os.environ.get("TG_TOKEN", "").strip().strip("\"'").strip()
 if TG_TOKEN.lower().startswith("bot"):
@@ -42,16 +47,118 @@ def send_telegram(text):
 
 
 @st.cache_resource
+def token_state():
+    return {"token": TOKEN or "", "at": 0.0, "tried": 0.0, "msg": "", "loaded": False}
+
+
+def cur_token():
+    return token_state()["token"]
+
+
+def _totp(secret, t=None):
+    """6-digit time-based code (RFC 6238, 30 s, SHA-1) - the same number an authenticator app shows."""
+    import base64, hashlib, hmac, struct
+    key = base64.b32decode(secret.upper() + "=" * (-len(secret) % 8))
+    msg = struct.pack(">Q", int((t or time.time()) // 30))
+    h = hmac.new(key, msg, hashlib.sha1).digest()
+    o = h[-1] & 15
+    return f"{(struct.unpack('>I', h[o:o + 4])[0] & 0x7FFFFFFF) % 1000000:06d}"
+
+
+def _token_from(j):
+    if isinstance(j, dict):
+        for k in ("accessToken", "access_token", "token"):
+            if isinstance(j.get(k), str) and len(j[k]) > 40:
+                return j[k]
+        for v in j.values():
+            t = _token_from(v)
+            if t:
+                return t
+    return ""
+
+
+def _token_store(tok, how):
+    ts_ = token_state()
+    ts_.update(token=tok, at=time.time(), msg=f"{how} at {datetime.now(IST):%d %b %H:%M}")
+    try:
+        with LOCK:
+            c = sqlite3.connect(DB, check_same_thread=False, timeout=30)
+            c.execute("CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT, at REAL)")
+            c.execute("INSERT OR REPLACE INTO kv VALUES('dhan_token', ?, ?)", (tok, time.time()))
+            c.execute("INSERT OR REPLACE INTO kv VALUES('dhan_token_env', ?, ?)", (TOKEN or "", time.time()))
+            c.commit()
+            c.close()
+    except Exception as e:
+        print("token save error:", e)
+
+
+def token_refresh(force=False):
+    """Keep the Dhan token fresh without manual work. With DHAN_PIN + DHAN_TOTP_SECRET a new 24-hour token is
+    generated; otherwise the current token is renewed while it is still valid. Never more than one try per 10 minutes."""
+    ts_ = token_state()
+    if not ts_["loaded"]:                               # after a restart: reuse the token saved earlier, if newer
+        ts_["loaded"] = True
+        try:
+            with LOCK:
+                c = sqlite3.connect(DB, check_same_thread=False, timeout=30)
+                c.execute("CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT, at REAL)")
+                r = c.execute("SELECT v, at FROM kv WHERE k='dhan_token'").fetchone()
+                e_ = c.execute("SELECT v FROM kv WHERE k='dhan_token_env'").fetchone()
+                c.close()
+            same_env = bool(e_) and e_[0] == (TOKEN or "")          # a token typed into Render since then wins
+            if r and r[0] and time.time() - r[1] < 23 * 3600 and same_env:
+                ts_.update(token=r[0], at=r[1], msg=f"saved token from {datetime.fromtimestamp(r[1], IST):%d %b %H:%M}")
+        except Exception:
+            pass
+    now = datetime.now(IST)
+    age = time.time() - ts_["at"] if ts_["at"] else 1e9
+    morning = now.hour * 60 + now.minute >= 8 * 60 + 20 and datetime.fromtimestamp(ts_["at"] or 0, IST).date() < now.date()
+    due = force or age > 20 * 3600 or (morning and now.weekday() < 5)
+    if not due or time.time() - ts_["tried"] < 600 or not CID:
+        return
+    ts_["tried"] = time.time()
+    try:
+        if AUTO_TOKEN:
+            r = requests.post("https://auth.dhan.co/app/generateAccessToken", timeout=20,
+                              params={"dhanClientId": CID, "pin": DHAN_PIN, "totp": _totp(DHAN_TOTP_SECRET)})
+            tok = _token_from(r.json()) if r.ok else ""
+            if tok:
+                _token_store(tok, "new token generated")
+            else:
+                ts_["msg"] = f"token generation failed at {now:%H:%M}: HTTP {r.status_code} {r.text[:120]}"
+        elif ts_["token"]:
+            r = requests.get(BASE + "/RenewToken", timeout=20, headers={"access-token": ts_["token"], "dhanClientId": CID})
+            tok = _token_from(r.json()) if r.ok else ""
+            if tok:
+                _token_store(tok, "token renewed")
+            else:
+                ts_["msg"] = f"token renew failed at {now:%H:%M}: HTTP {r.status_code} {r.text[:120]}"
+    except Exception as e:
+        ts_["msg"] = f"token refresh error at {now:%H:%M}: {str(e)[:120]}"
+    if "failed" in ts_["msg"] or "error" in ts_["msg"]:
+        try:
+            if ts_.get("warned") != f"{now:%Y-%m-%d}":
+                ts_["warned"] = f"{now:%Y-%m-%d}"
+                send_telegram("F-O: automatic Dhan token update did not work. " + ts_["msg"][:200]
+                              + "\nPlease set DHAN_ACCESS_TOKEN by hand today.")
+        except Exception:
+            pass
+
+
+@st.cache_resource
 def hist_state():
     return {"running": False, "done": 0, "total": 0, "msg": "", "rows": 0, "errs": [], "probe": [], "an_running": False}
 
 
 def hist_post(body, nocid=False, path="/charts/rollingoption"):
-    hd = {"access-token": TOKEN, "client-id": CID, "Content-Type": "application/json", "Accept": "application/json"}
-    if nocid:
-        hd.pop("client-id")
     for _ in range(4):
+        hd = {"access-token": cur_token(), "client-id": CID, "Content-Type": "application/json", "Accept": "application/json"}
+        if nocid:
+            hd.pop("client-id")
         r = requests.post(BASE + path, json=body, timeout=40, headers=hd)
+        if r.status_code in (401, 403) and _ == 0:          # token rejected: try a fresh one once
+            token_refresh(force=True)
+            continue
         if r.status_code != 429:
             break
         time.sleep(3)
@@ -828,7 +935,7 @@ def live_scan(now):
         except Exception as e:
             ls["note"] = f"scan error {sy}: {str(e)[:100]}"
             if "401" in str(e) or "DH-906" in str(e):
-                ls["note"] = "Dhan token expired: update DHAN_ACCESS_TOKEN in Render"
+                ls["note"] = "Dhan token rejected" + (" (automatic update will retry)" if AUTO_TOKEN else ": update DHAN_ACCESS_TOKEN in Render")
                 return n
     ls["last_scan"] = f"{now:%H:%M} bar {kmax}, {n} new"
     return n
@@ -876,8 +983,9 @@ def live_loop():
         try:
             now = datetime.now(IST).replace(tzinfo=None)
             mnow, d_s = now.hour * 60 + now.minute, now.strftime("%Y-%m-%d")
+            token_refresh()
             if now.weekday() < 5:
-                if ls["fit_day"] != d_s and mnow >= 525 and CID and TOKEN:      # from 08:45: top up history, then train
+                if ls["fit_day"] != d_s and mnow >= 525 and CID and HAVE_TOKEN:      # from 08:45: top up history, then train
                     ls["fit_day"] = d_s
                     ls["busy"] = "topping up history..."
                     fno_job(10)
@@ -893,7 +1001,7 @@ def live_loop():
                     left = live_close(now)                                  # retry every 3 min until every exit is saved
                     if not left or mnow >= 18 * 60:
                         ls["closed"] = d_s
-                if mnow >= 15 * 60 + 45 and ls["hist"] != d_s and CID and TOKEN:
+                if mnow >= 15 * 60 + 45 and ls["hist"] != d_s and CID and HAVE_TOKEN:
                     ls["hist"] = d_s
                     fno_job(5)
                 if (mnow >= 15 * 60 + 50 and ls["hist"] == d_s and ls.get("mom") != d_s
@@ -905,7 +1013,7 @@ def live_loop():
                     except Exception as e:
                         ls["note"] = f"monthly list error: {str(e)[:120]}"
                         ls["mom"] = d_s
-                if (9 * 60 + 25 <= mnow < 11 * 60 and CID and TOKEN and ls.get("swing_e_day") != d_s
+                if (9 * 60 + 25 <= mnow < 11 * 60 and CID and HAVE_TOKEN and ls.get("swing_e_day") != d_s
                         and mnow - ls.get("swing_e", -99) >= 5):                    # weekly list: record entry prices
                     ls["swing_e"] = mnow
                     if swing_enter(now) == 0:
@@ -933,7 +1041,7 @@ def live_loop():
 
 def ensure_live():
     ls = live_state()
-    if not (CID and TOKEN):
+    if not (CID and HAVE_TOKEN):
         return
     if ls["thread"] is None or not ls["thread"].is_alive():
         ls["thread"] = threading.Thread(target=live_loop, daemon=True)
@@ -1085,7 +1193,7 @@ def read_table(sql, args=()):
 
 st.title("📈 F&O price-model alerts")
 st.caption("Paper trading only, no real orders. Intraday alerts on every F&O stock plus a weekly market-neutral swing list. Research, not advice.")
-if not (CID and TOKEN):
+if not (CID and HAVE_TOKEN):
     st.error("Set DHAN_CLIENT_ID and DHAN_ACCESS_TOKEN in Render (Environment tab), then redeploy.")
 
 
@@ -1353,7 +1461,7 @@ def settings_tab():
     except Exception as e:
         st.caption(f"Data check failed: {e}")
     st.caption("Daily routine (automatic): 08:45 top up history and train; 10:20-14:40 scan; 15:31 close intraday trades; "
-               "15:45 save the day; Friday 15:50 close last week's list and make the new one. Keep DHAN_ACCESS_TOKEN fresh every morning.")
+               "15:45 save the day; Friday 15:50 close last week's list and make the new one. " + ("The Dhan token updates itself (PIN + TOTP). " if AUTO_TOKEN else "Keep DHAN_ACCESS_TOKEN fresh every morning. ") + (token_state()["msg"] or ""))
     b1, b2, b3 = st.columns(3)
     if b1.button("Send test Telegram", use_container_width=True):
         ok, info = send_telegram("Test from F&O price-model alerts: Telegram works.")
