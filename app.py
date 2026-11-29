@@ -1535,8 +1535,8 @@ def settings_tab():
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def _btst_run(min_drop):
-    """Backtest on the stored 5-min history of every F&O stock (see btst.py)."""
+def _btst_panel():
+    """Stored 5-min closes and traded value of every F&O stock, cut down to the few bars the backtest needs (see btst.py)."""
     import btst
     with LOCK:
         c = db()
@@ -1547,10 +1547,25 @@ def _btst_run(min_drop):
         with LOCK:
             c = db()
             rows = c.execute("SELECT day, b FROM fnod WHERE sym=? ORDER BY day", (sy,)).fetchall()
+            try:
+                vol = dict(c.execute("SELECT day, b FROM fnov WHERE sym=?", (sy,)).fetchall())
+            except Exception:
+                vol = {}
             c.close()
-        data[sy] = {d: btst.extract(np.frombuffer(b, np.float32)) for d, b in rows}
+        d = {}
+        for day, b in rows:
+            v = vol.get(day)
+            d[day] = btst.extract(np.frombuffer(b, np.float32), np.frombuffer(v, np.float32).reshape(3, 75)[2] if v else None)
+        data[sy] = d
     days, sy_, X = btst.build_panel(data)
-    return btst.report(days, sy_, X, min_drop_bp=min_drop), days, len(sy_)
+    return days, sy_, X
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _btst_run(min_drop, entry, liq_top, slip):
+    import btst
+    days, syms, X = _btst_panel()
+    return btst.report(days, syms, X, min_drop_bp=min_drop, entry=entry, liq_top=liq_top, slip_bp=slip), days, len(syms)
 
 
 @st.fragment
@@ -1561,17 +1576,29 @@ def btst_tab():
                "is not stored) against the previous close. 'Excess' = the picks minus the average of all F&O stocks that day, so a "
                "market-wide gap does not count. Splits and bonuses (moves over 25%) are dropped. Cash BTST costs about "
                f"{btst.COST_DELIVERY:.0f} bp round trip (STT on both sides), futures about {btst.COST_FUTURES:.0f} bp. Research, not advice.")
-    drop = st.selectbox("Only picks that fell at least (bp in the last 1.5 hours)", [0, 50, 100, 200, 300], index=0, key="btst_drop")
+    c1, c2 = st.columns(2)
+    drop = c1.selectbox("Only picks that fell at least (bp)", [0, 50, 100, 200, 300], index=0, key="btst_drop",
+                        help="Fall from 14:00 to the entry time")
+    entry = c2.selectbox("Buy at", list(btst.ENTRIES), index=2, key="btst_entry",
+                         help="15:30 is the closing price; 15:15 and 15:25 are what you could actually buy a little earlier. "
+                              "The fall is measured from 14:00 to this time.")
+    c3, c4 = st.columns(2)
+    liq = c3.selectbox("Stocks allowed", ["All F&O", "100 most liquid", "50 most liquid"], index=0, key="btst_liq",
+                       help="Liquidity = average traded value of the previous 20 days. Thin stocks have wide spreads that the cost "
+                            "numbers do not include.")
+    slip = c4.selectbox("Extra slippage (bp per round trip)", [0, 5, 10, 15, 25], index=0, key="btst_slip",
+                        help="Added on top of the 25 bp cash / 4 bp futures costs")
+    liq_top = {"All F&O": 0, "100 most liquid": 100, "50 most liquid": 50}[liq]
     if st.button("Run backtest", key="btst_go") or st.session_state.get("btst_ran"):
         st.session_state["btst_ran"] = True
         try:
             with st.spinner("Reading the stored history and testing..."):
-                r, days, ns = _btst_run(int(drop))
+                r, days, ns = _btst_run(int(drop), entry, liq_top, float(slip))
         except Exception as e:
             st.error(f"Backtest failed: {e}")
             return
         if "by_n" not in r:
-            st.info("Not enough stored history yet (Settings & data has 'Download missing 5-min history').")
+            st.info("No qualifying days with these settings, or not enough stored history yet (Settings & data has 'Download missing 5-min history').")
             return
         st.caption(f"{ns} stocks, {len(days)} trading days ({days[0]} to {days[-1]}).")
         sty = lambda d, cols: d.style.map(_color_bp, subset=[c for c in cols if c in d.columns])

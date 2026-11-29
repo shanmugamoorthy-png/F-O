@@ -4,7 +4,8 @@ import pandas as pd
 import btst as B
 
 
-def fake(seed, S=60, D=500, reversal=0.0, split_day=None):
+def fake(seed, S=80, D=500, reversal=0.0, split_day=None):
+    """Vectors in btst order: [14:00, 15:15, 15:25, close, 09:20, 09:45, 10:15, 11:15, traded value]. The first half of the stocks are liquid (high value)."""
     rng = np.random.default_rng(seed)
     days = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2024-01-01", periods=D)]
     data = {f"S{i}": {} for i in range(S)}
@@ -12,23 +13,24 @@ def fake(seed, S=60, D=500, reversal=0.0, split_day=None):
     late_prev = {s: 0.0 for s in data}
     for k, day in enumerate(days):
         mg = rng.normal(0, 0.004)
-        for s in data:
+        for i, s in enumerate(data):
             gap = mg + rng.normal(0, 0.008) - reversal * late_prev[s]
             o = last[s] * np.exp(gap)
             if split_day == k and s == "S0":
                 o /= 5.0                                   # a 1:5 split: unadjusted price drops 80% overnight
-            c09, c0945, c1015, c1115 = o, o * np.exp(rng.normal(0, .003)), o * np.exp(rng.normal(0, .004)), o * np.exp(rng.normal(0, .006))
             p14 = o * np.exp(rng.normal(0, .005))
-            late = rng.normal(0, 0.01)
-            close = p14 * np.exp(late)
-            # vector in BARS order: [14:00, close, 09:20, 09:45, 10:15, 11:15]
-            data[s][day] = np.array([p14, close, c09, c0945, c1015, c1115])
+            steps = rng.normal(0, 0.006, 3)                # 14:00->15:15, 15:15->15:25, 15:25->close
+            p1515 = p14 * np.exp(steps[0]); p1525 = p1515 * np.exp(steps[1]); close = p1525 * np.exp(steps[2])
+            late = float(steps.sum())
+            tv = (1e9 if i < S // 2 else 1e7) * rng.uniform(0.8, 1.2)
+            data[s][day] = np.array([p14, p1515, p1525, close, o, o * np.exp(rng.normal(0, .003)), o * np.exp(rng.normal(0, .004)),
+                                     o * np.exp(rng.normal(0, .006)), tv])
             last[s], late_prev[s] = close, late
-    return data
+    return days, data
 
 
 def test_random_has_no_edge():
-    days, syms, X = B.build_panel(fake(1))
+    days, syms, X = B.build_panel(fake(1)[1])
     r = B.report(days, syms, X)
     row = r["by_n"].query("side == 'losers' and N == 5").iloc[0]
     print(r["by_n"].to_string(index=False))
@@ -37,7 +39,7 @@ def test_random_has_no_edge():
 
 
 def test_planted_reversal_is_found():
-    days, syms, X = B.build_panel(fake(2, reversal=0.3))
+    days, syms, X = B.build_panel(fake(2, reversal=0.3)[1])
     r = B.report(days, syms, X)
     lo = r["by_n"].query("side == 'losers' and N == 5").iloc[0]
     ga = r["by_n"].query("side == 'gainers' and N == 5").iloc[0]
@@ -48,17 +50,17 @@ def test_planted_reversal_is_found():
 
 def test_no_lookahead_in_selection():
     """Changing next-day prices must not change who is picked."""
-    d = fake(3, D=60)
+    d = fake(3, D=60)[1]
     days, syms, X = B.build_panel(d)
     p1, _ = B.picks(days, syms, X)
     X2 = X.copy()
-    X2[1:, :, 2:] *= 1.02                                  # perturb every next-day bar except 14:00 / close columns
+    X2[1:, :, 4:8] *= 1.02                                  # perturb every next-day bar except 14:00 / close columns
     p2, _ = B.picks(days, syms, X2)
     assert (p1[["day", "side", "rank", "sym"]].values == p2[["day", "side", "rank", "sym"]].values).all()
 
 
 def test_split_and_missing_day_filters():
-    days, syms, X = B.build_panel(fake(4, D=80, split_day=40))
+    days, syms, X = B.build_panel(fake(4, D=80, split_day=40)[1])
     p, _ = B.picks(days, syms, X)
     assert p["open (09:20)"].min() > -B.MAX_MOVE_BP, "a 1:5 split must not count as a gap"
     assert not ((p.sym == "S0") & (p.next_day == days[40])).any()
@@ -68,7 +70,29 @@ def test_split_and_missing_day_filters():
     assert days[29] not in set(p4.day), "a long hole must not be bridged into one huge 'gap'"
 
 
+def test_entry_time_and_liquidity():
+    days, syms, X = B.build_panel(fake(5, reversal=0.3)[1])
+    res = {e: B.report(days, syms, X, entry=e)["by_n"].query("side == 'losers' and N == 5").iloc[0]["excess bp"] for e in B.ENTRIES}
+    print("excess by entry time:", {k: round(v, 1) for k, v in res.items()})
+    assert res["15:30 (close)"] > res["15:15"] > 5, res           # later entry sees more of the late move, so it carries more of the reversal
+    p, m = B.picks(days, syms, X, liq_top=40)
+    assert len(p) > 0 and set(p.sym) <= {f"S{i}" for i in range(40)}, "liquidity filter kept an illiquid stock"
+    p0, m0 = B.picks(days, syms, X, liq_top=0)
+    assert len(m) == len(m0) or len(m) <= len(m0)
+
+
+def test_liquidity_uses_only_past_days():
+    days, syms, X = B.build_panel(fake(6, D=80)[1])
+    p1, _ = B.picks(days, syms, X, liq_top=40)
+    X2 = X.copy()
+    X2[40:, :, B.TURN] = X2[40:, ::-1, B.TURN]             # shuffle traded value from day 40 on
+    p2, _ = B.picks(days, syms, X2, liq_top=40)
+    a, b2 = p1[p1.day < days[40]], p2[p2.day < days[40]]
+    assert len(a) == len(b2) and (a.sym.values == b2.sym.values).all(), "liquidity ranking used same-day or future values"
+
+
 if __name__ == "__main__":
-    for t in (test_random_has_no_edge, test_planted_reversal_is_found, test_no_lookahead_in_selection, test_split_and_missing_day_filters):
+    for t in (test_random_has_no_edge, test_planted_reversal_is_found, test_no_lookahead_in_selection, test_split_and_missing_day_filters,
+              test_entry_time_and_liquidity, test_liquidity_uses_only_past_days):
         t()
         print("PASS", t.__name__)
