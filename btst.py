@@ -10,7 +10,9 @@ import numpy as np
 import pandas as pd
 
 BARS = [56, 71, 73, 74, 0, 5, 11, 23]      # bar indexes kept: 14:00, 15:15, 15:25, 15:30 close, 09:20, 09:45, 10:15, 11:15
-C1400, TURN = 0, len(BARS)                  # column of the 14:00 price; last column = the day's traded value (price x volume)
+C1400, TURN = 0, len(BARS)
+LATE = len(BARS) + 1                        # extra column: traded value 14:05-15:15 (bars 57..71), for the volume-spike test
+NCOL = len(BARS) + 2                  # column of the 14:00 price; last column = the day's traded value (price x volume)
 ENTRIES = {"15:15": 1, "15:25": 2, "15:30 (close)": 3}
 EXITS = {"open (09:20)": 4, "09:45": 5, "10:15": 6, "11:15": 7, "next close": 3}
 COST_DELIVERY, COST_FUTURES = 25.0, 4.0     # round-trip bp: BTST in cash (STT both sides, stamp, DP) / in stock futures
@@ -24,7 +26,7 @@ LIQ_DAYS = 20                               # liquidity = average traded value o
 def extract(close75, vol75=None):
     """Kept bars (+ traded value) of one stock-day. close75 / vol75 = 75 floats, NaN where missing."""
     c = np.asarray(close75, dtype="float64")
-    out = np.full(len(BARS) + 1, np.nan)
+    out = np.full(NCOL, np.nan)
     if len(c) < 75:
         return out
     out[:len(BARS)] = c[BARS]
@@ -33,6 +35,10 @@ def extract(close75, vol75=None):
         m = np.isfinite(c[:75]) & np.isfinite(v)
         if m.sum() >= 60:
             out[TURN] = float((c[:75][m] * v[m]).sum())
+        w = np.zeros(75, bool); w[57:72] = True
+        mw = m & w
+        if mw.sum() >= 12:
+            out[LATE] = float((c[:75][mw] * v[mw]).sum())
     return out
 
 
@@ -48,7 +54,7 @@ def build_panel(data, min_share=0.5):
     cnt = {d: sum(1 for s in syms if d in data[s] and np.isfinite(data[s][d][LAST_CONT])) for d in alld}
     days = [d for d in alld if cnt[d] >= min_share * max(len(syms), 1)]
     ix = {d: i for i, d in enumerate(days)}
-    X = np.full((len(days), len(syms), len(BARS) + 1), np.nan)
+    X = np.full((len(days), len(syms), NCOL), np.nan)
     for j, s in enumerate(syms):
         for d, v in data[s].items():
             if d in ix:
@@ -64,6 +70,8 @@ def picks(days, syms, X, max_n=10, min_drop_bp=0.0, entry="15:30 (close)", liq_t
     ec = ENTRIES[entry]
     rows, mk = [], []
     sy = np.array(syms)
+    late = pd.DataFrame(X[:, :, LATE])
+    spike = (late / late.rolling(LIQ_DAYS, min_periods=LIQ_DAYS // 2).mean().shift(1)).values   # today's late volume vs the previous 20 days' (same window)
     tv = pd.DataFrame(X[:, :, TURN]).rolling(LIQ_DAYS, min_periods=LIQ_DAYS // 2).mean().shift(1).values   # uses days before d only
     for d in range(len(days) - 1):
         if (pd.Timestamp(days[d + 1]) - pd.Timestamp(days[d])).days > 4:      # a missing day in between: the gap would be too long
@@ -93,7 +101,7 @@ def picks(days, syms, X, max_n=10, min_drop_bp=0.0, entry="15:30 (close)", liq_t
                 if (side == "losers" and r[j] > -min_drop_bp) or (side == "gainers" and r[j] < min_drop_bp):
                     continue
                 rows.append({"day": days[d], "next_day": days[d + 1], "side": side, "rank": rk, "sym": sy[j], "drop_bp": float(r[j]),
-                             "regime": "auction (from 3 Aug 2026)" if days[d] >= CAS_START else "before auction", "entry": float(px[j]), "mkt_open": mrow["open (09:20)"], **{k: float(v[j]) for k, v in ex.items()}})
+                             "regime": "auction (from 3 Aug 2026)" if days[d] >= CAS_START else "before auction", "vol_spike": float(spike[d, j]), "entry": float(px[j]), "mkt_open": mrow["open (09:20)"], **{k: float(v[j]) for k, v in ex.items()}})
     return pd.DataFrame(rows), pd.DataFrame(mk).set_index("day") if mk else pd.DataFrame()
 
 
@@ -126,6 +134,11 @@ def report(days, syms, X, ns=(1, 3, 5, 10), min_drop_bp=0.0, entry="15:30 (close
     out["by_exit"] = pd.DataFrame([{"exit": k, **stat(l5, mkt, k, slip_bp)} for k in EXITS])
     out["by_year"] = pd.DataFrame([{"year": y, **stat(g, mkt, slip_bp=slip_bp)} for y, g in l5.groupby(l5.day.str[:4])])
     out["by_regime"] = pd.DataFrame([{"period": k, **stat(g, mkt, slip_bp=slip_bp)} for k, g in l5.groupby("regime")])
+    sp = l5.dropna(subset=["vol_spike"])
+    if len(sp) >= 40:
+        b = pd.cut(sp.vol_spike, [0, 1, 2, 1e9], labels=["normal volume (<1x)", "1-2x usual", "spike (2x+)"])
+        out["by_spike"] = pd.DataFrame([{"late volume vs usual": k, "avg x": round(g.vol_spike.mean(), 2), **stat(g, mkt, slip_bp=slip_bp)}
+                                        for k, g in sp.groupby(b, observed=True) if len(g) >= 20])
     if len(l5) >= 40:
         q = pd.qcut(l5.drop_bp, 4, labels=["fell most", "2nd", "3rd", "fell least"])
         out["by_drop"] = pd.DataFrame([{"fall in last 1.5h": k, "avg fall bp": round(g.drop_bp.mean(), 0), **stat(g, mkt, slip_bp=slip_bp)}

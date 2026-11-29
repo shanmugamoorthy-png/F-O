@@ -24,7 +24,7 @@ def fake(seed, S=80, D=500, reversal=0.0, split_day=None):
             late = float(steps.sum())
             tv = (1e9 if i < S // 2 else 1e7) * rng.uniform(0.8, 1.2)
             data[s][day] = np.array([p14, p1515, p1525, close, o, o * np.exp(rng.normal(0, .003)), o * np.exp(rng.normal(0, .004)),
-                                     o * np.exp(rng.normal(0, .006)), tv])
+                                     o * np.exp(rng.normal(0, .006)), tv, tv * 0.3 * rng.uniform(0.8, 1.2)])
             last[s], late_prev[s] = close, late
     return days, data
 
@@ -115,3 +115,17 @@ def test_auction_regime_uses_1515_bar():
     r = B.report(dd, sy, X, entry="15:25")
     assert not r["picks"].empty and set(r["picks"].regime) == {"before auction", "auction (from 3 Aug 2026)"}
     assert "by_regime" in r and len(r["by_regime"]) == 2
+
+
+def test_volume_spike_uses_past_only():
+    rng = np.random.default_rng(9)
+    S, D = 80, 40
+    days = [str(d.date()) for d in pd.bdate_range("2026-03-02", periods=D)]
+    data = {f"S{j}": {d: B.extract(100 * (1 + rng.normal(0, 0.003, 75)), rng.uniform(1e3, 2e3, 75)) for d in days} for j in range(S)}
+    dd, sy, X = B.build_panel(data)
+    r = B.report(dd, sy, X)
+    p = r["picks"]; assert "vol_spike" in p and p.vol_spike.notna().sum() > 300 and abs(p.vol_spike.mean() - 1) < 0.1
+    X2 = X.copy(); X2[-1, :, B.LATE] *= 50                     # change the last day only: earlier picks must not move
+    p2 = B.report(dd, sy, X2)["picks"]
+    k = p.day < dd[-2]
+    assert np.allclose(p[k].vol_spike, p2[k].vol_spike, equal_nan=True)

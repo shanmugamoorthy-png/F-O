@@ -1634,6 +1634,10 @@ def btst_tab():
             st.caption("From 3 Aug F&O stocks stop continuous trading at 15:15, so every entry is the 15:15 price and 'next close' is the 15:15 price too. "
                        "For a like-for-like comparison buy at 15:15.")
             st.dataframe(sty(r["by_regime"], cols), hide_index=True, use_container_width=True)
+        if "by_spike" in r and len(r["by_spike"]):
+            st.markdown("##### Worst 5 losers: by volume in the last 1.5 hours")
+            st.caption("Late-session traded value (14:05 to 15:15) divided by the same window's average over the previous 20 days. One test only: did high-volume falls bounce more?")
+            st.dataframe(sty(r["by_spike"], cols), hide_index=True, use_container_width=True)
         st.markdown("##### Worst 5 losers: by year")
         st.dataframe(sty(r["by_year"], cols), hide_index=True, use_container_width=True)
         p, m = r["picks"], r["market"]
