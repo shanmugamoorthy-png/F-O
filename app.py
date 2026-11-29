@@ -1564,14 +1564,21 @@ def _btst_panel():
             d[day] = btst.extract(np.frombuffer(b, np.float32), np.frombuffer(v, np.float32).reshape(3, 75)[2] if v else None)
         data[sy] = d
     days, sy_, X = btst.build_panel(data)
-    return days, sy_, X
+    cl = btst.ENTRIES["15:30 (close)"]
+    cnt = {}
+    for v in data.values():
+        for d, a in v.items():
+            cnt[d] = cnt.get(d, 0) + int(np.isfinite(a[cl]))
+    cnt = pd.Series(cnt).sort_index()
+    cov = cnt.groupby(cnt.index.str[:7]).mean().round(0).tail(8)       # stocks with data per day, monthly average
+    return days, sy_, X, cov
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def _btst_run(min_drop, entry, liq_top, slip):
     import btst
-    days, syms, X = _btst_panel()
-    return btst.report(days, syms, X, min_drop_bp=min_drop, entry=entry, liq_top=liq_top, slip_bp=slip), days, len(syms)
+    days, syms, X, cov = _btst_panel()
+    return btst.report(days, syms, X, min_drop_bp=min_drop, entry=entry, liq_top=liq_top, slip_bp=slip), days, len(syms), cov
 
 
 @st.fragment
@@ -1595,18 +1602,24 @@ def btst_tab():
     slip = c4.selectbox("Extra slippage (bp per round trip)", [0, 5, 10, 15, 25], index=0, key="btst_slip",
                         help="Added on top of the 25 bp cash / 4 bp futures costs")
     liq_top = {"All F&O": 0, "100 most liquid": 100, "50 most liquid": 50}[liq]
-    if st.button("Run backtest", key="btst_go") or st.session_state.get("btst_ran"):
+    go = st.button("Run backtest", key="btst_go")
+    if go:                                                  # a fresh press re-reads the stored history (results are cached for an hour otherwise)
+        _btst_panel.clear()
+        _btst_run.clear()
+    if go or st.session_state.get("btst_ran"):
         st.session_state["btst_ran"] = True
         try:
             with st.spinner("Reading the stored history and testing..."):
-                r, days, ns = _btst_run(int(drop), entry, liq_top, float(slip))
+                r, days, ns, cov = _btst_run(int(drop), entry, liq_top, float(slip))
         except Exception as e:
             st.error(f"Backtest failed: {e}")
             return
         if "by_n" not in r:
             st.info("No qualifying days with these settings, or not enough stored history yet (Settings & data has 'Download missing 5-min history').")
             return
-        st.caption(f"{ns} stocks, {len(days)} trading days ({days[0]} to {days[-1]}).")
+        st.caption(f"{ns} stocks, {len(days)} trading days ({days[0]} to {days[-1]}). Stocks with data per day, by month: "
+                   + ", ".join(f"{m} {int(v)}" for m, v in cov.items())
+                   + f". Days with fewer than half of the {ns} stocks are left out, so a month far below {ns} means its history is incomplete.")
         sty = lambda d, cols: d.style.map(_color_bp, subset=[c for c in cols if c in d.columns])
         cols = ["excess bp", "net cash bp", "net futures bp", "avg bp", "market bp"]
         st.markdown("##### Losers and gainers of the last 1.5 hours, next-day open")
