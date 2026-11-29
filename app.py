@@ -187,7 +187,8 @@ def hist_post(body, nocid=False, path="/charts/rollingoption"):
         if nocid:
             hd.pop("client-id")
         r = requests.post(BASE + path, json=body, timeout=40, headers=hd)
-        if r.status_code in (401, 403) and _ == 0:          # token rejected: try a fresh one once
+        bad_tok = r.status_code in (401, 403) or (r.status_code == 400 and "nvalid Token" in r.text)   # Dhan answers 400 DH-906 "Invalid Token"
+        if bad_tok and _ == 0:                              # token rejected: try a fresh one once
             token_refresh(force=True)
             continue
         if r.status_code != 429:
@@ -1518,6 +1519,11 @@ def settings_tab():
                 st.info(f"{'Saved' if ok else 'Not saved'}: {live_state()['note']}")
             except Exception as e:
                 st.error(f"Failed: {e}")
+    if st.button("Refresh Dhan token now", use_container_width=True,
+                 help="Generates a new Dhan token (needs DHAN_PIN and DHAN_TOTP_SECRET in Render). Use it when downloads say Invalid Token."):
+        token_state()["tried"] = 0.0
+        token_refresh(force=True)
+        st.info(token_state()["msg"] or "No change.")
     if st.button("Preview today's momentum top 20 (not saved)", use_container_width=True):
         try:
             d0, sc, _ = mom_rank()
