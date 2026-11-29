@@ -1261,7 +1261,7 @@ def auto_refresh():
 
 
 auto_refresh()
-tab1, tab2, tab4, tab5, tab3 = st.tabs(["Intraday alerts", "Weekly swing list", "Monthly momentum", "BTST losers", "Settings & data"])
+tab1, tab2, tab4, tab5, tab6, tab3 = st.tabs(["Intraday alerts", "Weekly swing list", "Monthly momentum", "BTST losers", "Momentum test", "Settings & data"])
 
 
 @st.fragment
