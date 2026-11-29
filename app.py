@@ -1650,6 +1650,96 @@ def btst_tab():
                    "of the table is needed before this means anything. Overnight gaps also carry news and market risk the data cannot show.")
 
 
+@st.cache_data(ttl=3600, show_spinner=False)
+def _wm_panel():
+    """Daily open (09:20 bar), close (last stored bar) and traded value of every F&O stock from the stored 5-min history."""
+    import wmom
+    with LOCK:
+        c = db()
+        syms = [r[0] for r in c.execute("SELECT sym FROM fnod GROUP BY sym HAVING COUNT(*) >= 200 ORDER BY sym")]
+        c.close()
+    data = {}
+    for sy in syms:
+        with LOCK:
+            c = db()
+            rows = c.execute("SELECT day, b FROM fnod WHERE sym=? ORDER BY day", (sy,)).fetchall()
+            try:
+                vol = dict(c.execute("SELECT day, b FROM fnov WHERE sym=?", (sy,)).fetchall())
+            except Exception:
+                vol = {}
+            c.close()
+        dd, oo, cc, tt = [], [], [], []
+        for day, b in rows:
+            x = np.frombuffer(b, np.float32).astype(float)
+            fin = np.flatnonzero(np.isfinite(x) & (x > 0))
+            if len(x) < 75 or not len(fin) or fin[0] != 0:
+                continue
+            v = vol.get(day)
+            t = np.nan
+            if v:
+                vv = np.frombuffer(v, np.float32).reshape(3, 75)[2].astype(float)
+                m = np.isfinite(x[:75]) & np.isfinite(vv)
+                if m.sum() >= 60:
+                    t = float((x[:75][m] * vv[m]).sum())
+            dd.append(day); oo.append(x[0]); cc.append(x[fin[-1]]); tt.append(t)
+        if len(dd) >= 200:
+            data[sy] = (dd, np.array(oo), np.array(cc), np.array(tt))
+    return wmom.prep(data)
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _wm_run(n, liq_top, slip, lookback):
+    import wmom
+    days, syms, O, C, TV = _wm_panel()
+    return wmom.report(days, syms, O, C, TV, n=n, liq_top=liq_top, slip=slip, lookback=lookback), days, len(syms)
+
+
+@st.fragment
+def wmom_tab():
+    import wmom
+    st.caption("Weekly momentum test on every F&O stock with stored history. On the last trading day of each week the stocks are ranked by their past "
+               "return; the top N are bought and the bottom N shorted at the next week's first open (09:20 price) and closed at that week's last "
+               "close. 'Excess' = the picks minus the average of all F&O stocks that week. The rules are fixed, nothing is fitted; the six lookbacks "
+               f"are all shown so none is cherry-picked. Futures cost {wmom.COST_FUT:.0f} bp round trip per leg per week. Splits and bonuses are dropped. "
+               "Research, not advice.")
+    c1, c2 = st.columns(2)
+    lb = c1.selectbox("Lookback for the detail tables", list(wmom.LOOKBACKS), index=4, key="wm_lb",
+                      help="'Skip last week' leaves out the most recent week, the usual way to avoid short-term reversal.")
+    n = c2.selectbox("Stocks long / short", [5, 10, 15, 20], index=1, key="wm_n")
+    c3, c4 = st.columns(2)
+    liq = c3.selectbox("Stocks allowed", ["All F&O", "100 most liquid", "50 most liquid"], index=1, key="wm_liq")
+    slip = c4.selectbox("Extra slippage (bp per round trip per leg)", [0, 5, 10, 15], index=2, key="wm_slip")
+    liq_top = {"All F&O": 0, "100 most liquid": 100, "50 most liquid": 50}[liq]
+    go = st.button("Run momentum test", key="wm_go")
+    if go:
+        _wm_panel.clear()
+        _wm_run.clear()
+    if go or st.session_state.get("wm_ran"):
+        st.session_state["wm_ran"] = True
+        try:
+            with st.spinner("Reading the stored history and testing..."):
+                r, days, ns = _wm_run(int(n), liq_top, float(slip), lb)
+        except Exception as e:
+            st.error(f"Test failed: {e}")
+            return
+        if "summary" not in r:
+            st.info("Not enough stored history for this lookback yet.")
+            return
+        w = r["weeks"]
+        st.caption(f"{ns} stocks, {len(days)} trading days ({days[0]} to {days[-1]}), {len(w)} weeks tested.")
+        sty = lambda d: d.style.map(_color_bp, subset=[c for c in ["avg bp/week", "excess bp/week", "net futures bp/week"] if c in d.columns])
+        st.markdown(f"##### {lb}: long, short and long-short")
+        st.dataframe(sty(r["summary"]), hide_index=True, use_container_width=True)
+        st.markdown("##### Long-short for every lookback")
+        st.dataframe(sty(r["by_lookback"]), hide_index=True, use_container_width=True)
+        st.markdown(f"##### {lb}: long-short by year")
+        st.dataframe(sty(r["by_year"]), hide_index=True, use_container_width=True)
+        ls = (w["long"] - w["short"]).set_axis(pd.to_datetime(w.week_start))
+        st.line_chart((ls - 2 * (wmom.COST_FUT + float(slip))).cumsum().rename("cumulative long-short after cost (bp)"))
+        st.download_button("Download weekly picks (CSV)", w.to_csv(index=False), "momentum_weeks.csv", "text/csv", key="wm_dl")
+        st.caption("Look at 'net after cost, t' (about 2 or more is needed) and whether the recent years agree with the full period.")
+
+
 with tab1:
     intraday_tab()
 with tab2:
@@ -1658,6 +1748,8 @@ with tab4:
     momentum_tab()
 with tab5:
     btst_tab()
+with tab6:
+    wmom_tab()
 with tab3:
     settings_tab()
 
