@@ -1260,7 +1260,7 @@ def auto_refresh():
 
 
 auto_refresh()
-tab1, tab2, tab4, tab3 = st.tabs(["Intraday alerts", "Weekly swing list", "Monthly momentum", "Settings & data"])
+tab1, tab2, tab4, tab5, tab3 = st.tabs(["Intraday alerts", "Weekly swing list", "Monthly momentum", "BTST losers", "Settings & data"])
 
 
 @st.fragment
@@ -1534,12 +1534,75 @@ def settings_tab():
         download_status()
 
 
+@st.cache_data(ttl=3600, show_spinner=False)
+def _btst_run(min_drop):
+    """Backtest on the stored 5-min history of every F&O stock (see btst.py)."""
+    import btst
+    with LOCK:
+        c = db()
+        syms = [r[0] for r in c.execute("SELECT sym FROM fnod GROUP BY sym HAVING COUNT(*) >= 200 ORDER BY sym")]
+        c.close()
+    data = {}
+    for sy in syms:
+        with LOCK:
+            c = db()
+            rows = c.execute("SELECT day, b FROM fnod WHERE sym=? ORDER BY day", (sy,)).fetchall()
+            c.close()
+        data[sy] = {d: btst.extract(np.frombuffer(b, np.float32)) for d, b in rows}
+    days, sy_, X = btst.build_panel(data)
+    return btst.report(days, sy_, X, min_drop_bp=min_drop), days, len(sy_)
+
+
+@st.fragment
+def btst_tab():
+    import btst
+    st.caption("BTST test on every F&O stock with stored history: each day take the stocks that fell the most from 14:00 to the 15:30 close, "
+               "buy at the close, sell the next trading day. Gap = next-day price at 09:20 (the first 5-minute close; the exact 09:15 print "
+               "is not stored) against the previous close. 'Excess' = the picks minus the average of all F&O stocks that day, so a "
+               "market-wide gap does not count. Splits and bonuses (moves over 25%) are dropped. Cash BTST costs about "
+               f"{btst.COST_DELIVERY:.0f} bp round trip (STT on both sides), futures about {btst.COST_FUTURES:.0f} bp. Research, not advice.")
+    drop = st.selectbox("Only picks that fell at least (bp in the last 1.5 hours)", [0, 50, 100, 200, 300], index=0, key="btst_drop")
+    if st.button("Run backtest", key="btst_go") or st.session_state.get("btst_ran"):
+        st.session_state["btst_ran"] = True
+        try:
+            with st.spinner("Reading the stored history and testing..."):
+                r, days, ns = _btst_run(int(drop))
+        except Exception as e:
+            st.error(f"Backtest failed: {e}")
+            return
+        if "by_n" not in r:
+            st.info("Not enough stored history yet (Settings & data has 'Download missing 5-min history').")
+            return
+        st.caption(f"{ns} stocks, {len(days)} trading days ({days[0]} to {days[-1]}).")
+        sty = lambda d, cols: d.style.map(_color_bp, subset=[c for c in cols if c in d.columns])
+        cols = ["excess bp", "net cash bp", "net futures bp", "avg bp", "market bp"]
+        st.markdown("##### Losers and gainers of the last 1.5 hours, next-day open")
+        st.dataframe(sty(r["by_n"], cols), hide_index=True, use_container_width=True)
+        st.markdown("##### Worst 5 losers: when to sell")
+        st.dataframe(sty(r["by_exit"], cols), hide_index=True, use_container_width=True)
+        if "by_drop" in r:
+            st.markdown("##### Worst 5 losers: by how far they fell")
+            st.dataframe(sty(r["by_drop"], cols), hide_index=True, use_container_width=True)
+        st.markdown("##### Worst 5 losers: by year")
+        st.dataframe(sty(r["by_year"], cols), hide_index=True, use_container_width=True)
+        p, m = r["picks"], r["market"]
+        l5 = p[(p.side == "losers") & (p["rank"] <= 5)]
+        if len(l5):
+            ex = (l5.groupby("day")["open (09:20)"].mean() - m["open (09:20)"].reindex(l5.day.unique())).dropna()
+            st.line_chart(ex.cumsum().rename("cumulative excess gap, worst-5 losers (bp, before cost)"))
+        st.download_button("Download all picks (CSV)", p.to_csv(index=False), "btst_picks.csv", "text/csv", key="btst_dl")
+        st.caption("Read 'net cash bp' / 'net futures bp' (average gap minus cost) and 't (excess)': a t-stat near 2 or more in BOTH years "
+                   "of the table is needed before this means anything. Overnight gaps also carry news and market risk the data cannot show.")
+
+
 with tab1:
     intraday_tab()
 with tab2:
     swing_tab()
 with tab4:
     momentum_tab()
+with tab5:
+    btst_tab()
 with tab3:
     settings_tab()
 
