@@ -1564,7 +1564,7 @@ def _btst_panel():
             d[day] = btst.extract(np.frombuffer(b, np.float32), np.frombuffer(v, np.float32).reshape(3, 75)[2] if v else None)
         data[sy] = d
     days, sy_, X = btst.build_panel(data)
-    cl = btst.ENTRIES["15:30 (close)"]
+    cl = btst.LAST_CONT
     cnt = {}
     for v in data.values():
         for d, a in v.items():
@@ -1629,6 +1629,11 @@ def btst_tab():
         if "by_drop" in r:
             st.markdown("##### Worst 5 losers: by how far they fell")
             st.dataframe(sty(r["by_drop"], cols), hide_index=True, use_container_width=True)
+        if "by_regime" in r:
+            st.markdown("##### Worst 5 losers: before vs after the closing auction (3 Aug 2026)")
+            st.caption("From 3 Aug F&O stocks stop continuous trading at 15:15, so every entry is the 15:15 price and 'next close' is the 15:15 price too. "
+                       "For a like-for-like comparison buy at 15:15.")
+            st.dataframe(sty(r["by_regime"], cols), hide_index=True, use_container_width=True)
         st.markdown("##### Worst 5 losers: by year")
         st.dataframe(sty(r["by_year"], cols), hide_index=True, use_container_width=True)
         p, m = r["picks"], r["market"]

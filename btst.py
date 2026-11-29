@@ -16,6 +16,8 @@ EXITS = {"open (09:20)": 4, "09:45": 5, "10:15": 6, "11:15": 7, "next close": 3}
 COST_DELIVERY, COST_FUTURES = 25.0, 4.0     # round-trip bp: BTST in cash (STT both sides, stamp, DP) / in stock futures
 MAX_MOVE_BP = 2500                          # overnight moves beyond 25% are splits / bonuses in unadjusted data: dropped
 MIN_STOCKS = 30                             # a day needs at least this many valid stocks
+CAS_START = "2026-08-03"                    # SEBI closing auction session: F&O stocks stop continuous trading at 15:15 from this day
+LAST_CONT = 1                               # column of the 15:15 bar = last continuous-trading price on and after CAS_START
 LIQ_DAYS = 20                               # liquidity = average traded value of the previous 20 days (never the same day)
 
 
@@ -34,11 +36,16 @@ def extract(close75, vol75=None):
     return out
 
 
+def col(day, c):
+    """Column to read on `day`: from CAS_START the 15:25 / 15:30 bars no longer exist as normal trading, so they become the 15:15 bar."""
+    return LAST_CONT if (c in (ENTRIES["15:25"], ENTRIES["15:30 (close)"]) and day >= CAS_START) else c
+
+
 def build_panel(data, min_share=0.5):
     """data = {sym: {day: vector from extract()}} -> (days, syms, X[day, sym, column]). Thin days (holidays, half downloads) are dropped."""
     syms = sorted(data)
     alld = sorted({d for v in data.values() for d in v})
-    cnt = {d: sum(1 for s in syms if d in data[s] and np.isfinite(data[s][d][ENTRIES["15:30 (close)"]])) for d in alld}
+    cnt = {d: sum(1 for s in syms if d in data[s] and np.isfinite(data[s][d][LAST_CONT])) for d in alld}
     days = [d for d in alld if cnt[d] >= min_share * max(len(syms), 1)]
     ix = {d: i for i, d in enumerate(days)}
     X = np.full((len(days), len(syms), len(BARS) + 1), np.nan)
@@ -61,9 +68,10 @@ def picks(days, syms, X, max_n=10, min_drop_bp=0.0, entry="15:30 (close)", liq_t
     for d in range(len(days) - 1):
         if (pd.Timestamp(days[d + 1]) - pd.Timestamp(days[d])).days > 4:      # a missing day in between: the gap would be too long
             continue
-        px = X[d, :, ec]
+        ecd = col(days[d], ec)
+        px = X[d, :, ecd]
         r = (px / X[d, :, C1400] - 1) * 1e4
-        ex = {k: (X[d + 1, :, c] / px - 1) * 1e4 for k, c in EXITS.items()}
+        ex = {k: (X[d + 1, :, col(days[d + 1], c)] / px - 1) * 1e4 for k, c in EXITS.items()}
         ok = np.isfinite(r) & np.isfinite(px) & (px > 0)
         for v in ex.values():
             ok &= np.isfinite(v)
@@ -85,7 +93,7 @@ def picks(days, syms, X, max_n=10, min_drop_bp=0.0, entry="15:30 (close)", liq_t
                 if (side == "losers" and r[j] > -min_drop_bp) or (side == "gainers" and r[j] < min_drop_bp):
                     continue
                 rows.append({"day": days[d], "next_day": days[d + 1], "side": side, "rank": rk, "sym": sy[j], "drop_bp": float(r[j]),
-                             "entry": float(px[j]), "mkt_open": mrow["open (09:20)"], **{k: float(v[j]) for k, v in ex.items()}})
+                             "regime": "auction (from 3 Aug 2026)" if days[d] >= CAS_START else "before auction", "entry": float(px[j]), "mkt_open": mrow["open (09:20)"], **{k: float(v[j]) for k, v in ex.items()}})
     return pd.DataFrame(rows), pd.DataFrame(mk).set_index("day") if mk else pd.DataFrame()
 
 
@@ -117,6 +125,7 @@ def report(days, syms, X, ns=(1, 3, 5, 10), min_drop_bp=0.0, entry="15:30 (close
     l5 = p[(p.side == "losers") & (p["rank"] <= 5)]
     out["by_exit"] = pd.DataFrame([{"exit": k, **stat(l5, mkt, k, slip_bp)} for k in EXITS])
     out["by_year"] = pd.DataFrame([{"year": y, **stat(g, mkt, slip_bp=slip_bp)} for y, g in l5.groupby(l5.day.str[:4])])
+    out["by_regime"] = pd.DataFrame([{"period": k, **stat(g, mkt, slip_bp=slip_bp)} for k, g in l5.groupby("regime")])
     if len(l5) >= 40:
         q = pd.qcut(l5.drop_bp, 4, labels=["fell most", "2nd", "3rd", "fell least"])
         out["by_drop"] = pd.DataFrame([{"fall in last 1.5h": k, "avg fall bp": round(g.drop_bp.mean(), 0), **stat(g, mkt, slip_bp=slip_bp)}

@@ -96,3 +96,22 @@ if __name__ == "__main__":
               test_entry_time_and_liquidity, test_liquidity_uses_only_past_days):
         t()
         print("PASS", t.__name__)
+
+
+def test_auction_regime_uses_1515_bar():
+    rng = np.random.default_rng(5)
+    S, D = 80, 12
+    days = [str(d.date()) for d in pd.bdate_range("2026-07-27", periods=D)]
+    data = {}
+    for j in range(S):
+        data[f"S{j}"] = {}
+        for d in days:
+            v = np.full(75, 100.0) * (1 + rng.normal(0, 0.003, 75)); vol = np.full(75, 1e4)
+            if d >= B.CAS_START:
+                v[72:] = np.nan                                  # no bars after 15:15 under the auction
+            data[f"S{j}"][d] = B.extract(v, vol)
+    dd, sy, X = B.build_panel(data)
+    assert len(dd) == D                                          # post-auction days are not dropped
+    r = B.report(dd, sy, X, entry="15:25")
+    assert not r["picks"].empty and set(r["picks"].regime) == {"before auction", "auction (from 3 Aug 2026)"}
+    assert "by_regime" in r and len(r["by_regime"]) == 2
