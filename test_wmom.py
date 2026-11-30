@@ -39,3 +39,18 @@ def test_prep():
     data = {f"S{i}": (["2024-01-01", "2024-01-02"], np.array([1., 2]), np.array([1., 2]), np.array([5., 5])) for i in range(3)}
     d, s, O, C, TV = W.prep(data)
     assert d == ["2024-01-01", "2024-01-02"] and C.shape == (2, 3)
+
+
+def test_monthly():
+    d, s, O, C, TV = fake(7, D=1100, mom=1.0)
+    w = W.weekly(d, s, O, C, TV, W.LOOKBACKS_M["12 months, skip last month"], period="month")
+    assert len(w) > 20 and W._t(w["long"] - w["short"]) > 2
+    r = W.report(d, s, O, C, TV, lookback="12 months, skip last month", period="month")
+    assert len(r["by_lookback"]) == 5 and "net cash bp" in r["summary"].columns
+    d2, s2, O2, C2, TV2 = fake(8, D=1100)
+    assert abs(W._t((lambda x: x["long"] - x["short"])(W.weekly(d2, s2, O2, C2, TV2, W.LOOKBACKS_M["12 months"], period="month")))) < 3
+    # no look-ahead: changing prices after the last decision month must not change earlier rows
+    O3, C3 = O.copy(), C.copy(); O3[-45:] *= 1.4; C3[-45:] *= 1.4
+    w3 = W.weekly(d, s, O3, C3, TV, W.LOOKBACKS_M["12 months, skip last month"], period="month")
+    k = w.week_start < d[-90]
+    pd.testing.assert_frame_equal(w[k].reset_index(drop=True).drop(columns=["stocks"]), w3[w3.week_start < d[-90]].reset_index(drop=True).drop(columns=["stocks"]))

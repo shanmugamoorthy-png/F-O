@@ -1688,10 +1688,10 @@ def _wm_panel():
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def _wm_run(n, liq_top, slip, lookback):
+def _wm_run(n, liq_top, slip, lookback, period="week"):
     import wmom
     days, syms, O, C, TV = _wm_panel()
-    return wmom.report(days, syms, O, C, TV, n=n, liq_top=liq_top, slip=slip, lookback=lookback), days, len(syms)
+    return wmom.report(days, syms, O, C, TV, n=n, liq_top=liq_top, slip=slip, lookback=lookback, period=period), days, len(syms)
 
 
 @st.fragment
@@ -1702,9 +1702,13 @@ def wmom_tab():
                "close. 'Excess' = the picks minus the average of all F&O stocks that week. The rules are fixed, nothing is fitted; the six lookbacks "
                f"are all shown so none is cherry-picked. Futures cost {wmom.COST_FUT:.0f} bp round trip per leg per week. Splits and bonuses are dropped. "
                "Research, not advice.")
+    per = st.radio("Holding period", ["Weekly", "Monthly"], horizontal=True, key="wm_per",
+                   help="Monthly: decide on the month's last trading day, buy the next month's first open (09:20), sell the month after's first open.")
+    period = "month" if per == "Monthly" else "week"
+    lbs = wmom.LOOKBACKS_M if period == "month" else wmom.LOOKBACKS
     c1, c2 = st.columns(2)
-    lb = c1.selectbox("Lookback for the detail tables", list(wmom.LOOKBACKS), index=4, key="wm_lb",
-                      help="'Skip last week' leaves out the most recent week, the usual way to avoid short-term reversal.")
+    lb = c1.selectbox("Lookback for the detail tables", list(lbs), index=4, key="wm_lb_" + period,
+                      help="'Skip last' leaves out the most recent period (12-1 = classic momentum).")
     n = c2.selectbox("Stocks long / short", [5, 10, 15, 20], index=1, key="wm_n")
     c3, c4 = st.columns(2)
     liq = c3.selectbox("Stocks allowed", ["All F&O", "100 most liquid", "50 most liquid"], index=1, key="wm_liq")
@@ -1718,7 +1722,7 @@ def wmom_tab():
         st.session_state["wm_ran"] = True
         try:
             with st.spinner("Reading the stored history and testing..."):
-                r, days, ns = _wm_run(int(n), liq_top, float(slip), lb)
+                r, days, ns = _wm_run(int(n), liq_top, float(slip), lb, period)
         except Exception as e:
             st.error(f"Test failed: {e}")
             return
@@ -1726,8 +1730,8 @@ def wmom_tab():
             st.info("Not enough stored history for this lookback yet.")
             return
         w = r["weeks"]
-        st.caption(f"{ns} stocks, {len(days)} trading days ({days[0]} to {days[-1]}), {len(w)} weeks tested.")
-        sty = lambda d: d.style.map(_color_bp, subset=[c for c in ["avg bp/week", "excess bp/week", "net futures bp/week"] if c in d.columns])
+        st.caption(f"{ns} stocks, {len(days)} trading days ({days[0]} to {days[-1]}), {len(w)} {period}s tested.")
+        sty = lambda d: d.style.map(_color_bp, subset=[c for c in ["avg bp/period", "excess bp/period", "net futures bp/period", "net cash bp"] if c in d.columns])
         st.markdown(f"##### {lb}: long, short and long-short")
         st.dataframe(sty(r["summary"]), hide_index=True, use_container_width=True)
         st.markdown("##### Long-short for every lookback")

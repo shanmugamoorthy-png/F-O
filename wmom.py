@@ -7,6 +7,8 @@ import pandas as pd
 
 LOOKBACKS = {"1 week": (1, 0), "4 weeks": (4, 0), "12 weeks": (12, 0), "26 weeks": (26, 0),
              "12 weeks, skip last week": (12, 1), "26 weeks, skip last week": (26, 1)}
+LOOKBACKS_M = {"1 month": (1, 0), "3 months, skip last month": (3, 1), "6 months, skip last month": (6, 1),
+               "12 months": (12, 0), "12 months, skip last month": (12, 1)}      # the last one is the classic 12-1 momentum
 COST_FUT, COST_CASH = 4.0, 25.0           # round-trip bp per leg per week (stock futures / cash delivery)
 MAX_DAY_BP, MAX_WEEK_BP = 2500, 3000      # unadjusted splits / bonuses: a day over 25% or a week over 30% is dropped
 LIQ_DAYS, MIN_STOCKS = 20, 30
@@ -37,24 +39,42 @@ def weeks_of(days):
     return out
 
 
-def weekly(days, syms, O, C, TV, lookback, n=10, liq_top=0):
-    """One row per week: long / short / market average return (bp) for the week after the decision day."""
+def months_of(days):
+    """[(first_idx, last_idx)] of every calendar month present."""
+    key = pd.Series(days).str[:7].to_numpy()
+    out, start = [], 0
+    for i in range(1, len(days) + 1):
+        if i == len(days) or key[i] != key[start]:
+            out.append((start, i - 1)); start = i
+    return out
+
+
+def weekly(days, syms, O, C, TV, lookback, n=10, liq_top=0, period="week"):
+    """One row per period: long / short / market average return (bp). period="week": decide on the week's last day, hold the next week
+    (first open to last close). period="month": decide on the month's last day, buy the next month's first open, sell the month after's first open."""
     L, skip = lookback
-    wk = weeks_of(days)
+    month = period == "month"
+    wk = months_of(days) if month else weeks_of(days)
+    ahead = 2 if month else 1
+    max_ret = 6000 if month else MAX_WEEK_BP
     dr = np.vstack([np.full((1, C.shape[1]), np.nan), C[1:] / C[:-1] - 1]) * 1e4
     bad = (np.abs(dr) > MAX_DAY_BP).astype(float)
     badc = np.cumsum(np.nan_to_num(bad), axis=0)
     tv = pd.DataFrame(TV).rolling(LIQ_DAYS, min_periods=LIQ_DAYS // 2).mean().shift(1).values   # liquidity from days before the decision day
     rows = []
-    for w in range(L + skip, len(wk) - 1):
+    for w in range(L + skip, len(wk) - ahead):
         d = wk[w][1]
         a, b = wk[w - L - skip][1], wk[w - skip][1]            # past window: close of week w-L-skip to close of week w-skip
-        if (pd.Timestamp(days[wk[w + 1][0]]) - pd.Timestamp(days[d])).days > 6:
+        if (pd.Timestamp(days[wk[w + 1][0]]) - pd.Timestamp(days[d])).days > (7 if month else 6):
             continue                                            # a missing stretch of days
         mom = C[b] / C[a] - 1
         e, x = wk[w + 1]
-        ret = (C[x] / O[e] - 1) * 1e4
-        ok = np.isfinite(mom) & np.isfinite(ret) & (badc[d] - badc[a] == 0) & (np.abs(ret) <= MAX_WEEK_BP) & (badc[x] - badc[e - 1] == 0)
+        if month:
+            x = wk[w + 2][0]                                    # exit at the first open of the month after
+            ret = (O[x] / O[e] - 1) * 1e4
+        else:
+            ret = (C[x] / O[e] - 1) * 1e4
+        ok = np.isfinite(mom) & np.isfinite(ret) & (badc[d] - badc[a] == 0) & (np.abs(ret) <= max_ret) & (badc[x] - badc[e - 1] == 0)
         if liq_top:
             t = tv[d]; fin = np.flatnonzero(np.isfinite(t))
             keep = np.zeros(len(t), bool); keep[fin[np.argsort(-t[fin])][:liq_top]] = True
@@ -74,7 +94,7 @@ def _t(x):
     return round(x.mean() / (sd / np.sqrt(len(x))), 2) if sd and sd > 0 else np.nan
 
 
-def summary(w, slip=0.0):
+def summary(w, slip=0.0, cash=False):
     """Rows: long top N, short bottom N (as a short position), long-short. avg = weekly bp, excess = vs the all-stock average."""
     if w.empty:
         return pd.DataFrame()
@@ -83,22 +103,25 @@ def summary(w, slip=0.0):
             "Long-short (market neutral)": (w["long"] - w["short"], w["long"] - w["short"], 2 * (COST_FUT + slip))}
     out = []
     for k, (pnl, ex, cost) in legs.items():
-        out.append({"position": k, "weeks": len(pnl), "up %": round((pnl > 0).mean() * 100, 1), "avg bp/week": round(pnl.mean(), 1),
-                    "excess bp/week": round(ex.mean(), 1), "t (excess)": _t(ex), "net futures bp/week": round(pnl.mean() - cost, 1),
+        out.append({"position": k, "periods": len(pnl), "up %": round((pnl > 0).mean() * 100, 1), "avg bp/period": round(pnl.mean(), 1),
+                    "excess bp/period": round(ex.mean(), 1), "t (excess)": _t(ex), "net futures bp/period": round(pnl.mean() - cost, 1),
                     "net after cost, t": _t(pnl - cost)})
+        if cash and k == "Long top N":
+            out[-1]["net cash bp"] = round(pnl.mean() - COST_CASH - slip, 1)
     return pd.DataFrame(out)
 
 
-def report(days, syms, O, C, TV, n=10, liq_top=0, slip=0.0, lookback="12 weeks, skip last week"):
-    w = weekly(days, syms, O, C, TV, LOOKBACKS[lookback], n, liq_top)
+def report(days, syms, O, C, TV, n=10, liq_top=0, slip=0.0, lookback="12 weeks, skip last week", period="week"):
+    lbs = LOOKBACKS_M if period == "month" else LOOKBACKS
+    w = weekly(days, syms, O, C, TV, lbs[lookback], n, liq_top, period)
     out = {"weeks": w}
     if w.empty:
         return out
-    out["summary"] = summary(w, slip)
+    out["summary"] = summary(w, slip, cash=period == "month")
     out["by_year"] = pd.DataFrame([{"year": y, **summary(g, slip).iloc[2].drop("position").to_dict()} for y, g in w.groupby(w.week_start.str[:4])])
     allr = []
-    for k, lb in LOOKBACKS.items():
-        wk = w if k == lookback else weekly(days, syms, O, C, TV, lb, n, liq_top)
+    for k, lb in lbs.items():
+        wk = w if k == lookback else weekly(days, syms, O, C, TV, lb, n, liq_top, period)
         if not wk.empty:
             allr.append({"lookback": k, **summary(wk, slip).iloc[2].drop("position").to_dict()})
     out["by_lookback"] = pd.DataFrame(allr)
