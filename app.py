@@ -1422,8 +1422,14 @@ def swing_tab():
 def momentum_tab():
     st.caption(f"Last trading day of each month after 15:50: rank all F&O stocks by their return from 12 months ago to 1 month ago "
                f"and list the top {MOM_TOP}. Entry next trading day 09:20 (equal amounts), exit the first trading day of the next "
-               "month 09:20. Compared with holding all F&O stocks equally. Backtest: +141 bp a month over the market after costs, "
-               "t-stat 2.5 (2023-2026). Judge after about 6 months. Paper only.")
+               "month 09:20. Compared with holding all F&O stocks equally. Backtest of the top 20: +141 bp a month over the market after costs, "
+               "t-stat 2.5 (2023-2026). Top 10 backtest (45 months): +162 bp a month over the market (t 2.25), but about -48 bp in 2025 and "
+               "the picks move about 1.5x the market. Judge after about 6 months. Paper only, virtual money.")
+    v1, v2 = st.columns(2)
+    topn = v1.radio("Track", ["Top 10", "Top 20"], horizontal=True, key="m_topn")
+    NTOP = 10 if topn == "Top 10" else 20
+    cap = v2.number_input("Virtual money (₹)", min_value=100000, max_value=100000000, value=1000000, step=100000, key="m_cap",
+                          help="Split equally across the stocks. Shares are whole numbers, so a little cash is left over.")
     mom_db()
     t = read_table("SELECT * FROM mompaper ORDER BY mon_day DESC, rnk")
     stt = read_table("SELECT * FROM momstat ORDER BY mon_day DESC")
@@ -1431,35 +1437,51 @@ def momentum_tab():
         st.info("No monthly list yet. The first one is made on the last trading day of the month after 15:50 "
                 "(Settings & data has a preview of today's ranking).")
         return
+    done = t[(t.rnk <= NTOP) & t.bp.notna()]
+    lbn = done.groupby("mon_day").bp.mean()
+    mk = stt.set_index("mon_day").mkt_bp.reindex(lbn.index)
     c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Finished months", f"{len(stt)}")
-    c2.metric("Top 20, average month", f"{stt.list_bp.mean():+.0f} bp" if len(stt) else "-")
-    c3.metric("All F&O stocks", f"{stt.mkt_bp.mean():+.0f} bp" if len(stt) else "-")
-    c4.metric("Difference", f"{(stt.list_bp - stt.mkt_bp).mean():+.0f} bp" if len(stt) else "-")
+    c1.metric("Finished months", f"{len(lbn)}")
+    c2.metric(f"{topn}, average month", f"{lbn.mean():+.0f} bp" if len(lbn) else "-")
+    c3.metric("All F&O stocks", f"{mk.mean():+.0f} bp" if len(lbn) else "-")
+    c4.metric("Difference", f"{(lbn - mk).mean():+.0f} bp" if len(lbn) else "-")
     mons = list(dict.fromkeys(t.mon_day))
     msel = st.selectbox("List decided on", mons, index=0, key="m_mon")
-    w = t[t.mon_day == msel]
+    w = t[(t.mon_day == msel) & (t.rnk <= NTOP)].copy()
     sm = sectors_cached()
+    amt = cap / max(len(w), 1)
+    px = w.entry.fillna(w.ref)                                        # entry price once recorded, else the last close
+    qty = np.floor(amt / px).where(px > 0, 0)
+    w["qty"], w["inv"] = qty, qty * px
+    w["pnl"] = qty * (w.exit - w.entry)
     show = pd.DataFrame({"#": w.rnk, "Stock": w.sym, "Sector": w.sym.map(sm).fillna(""), "12-1 return": txt(w.score * 100, "{:+.0f}%"),
-                         "Entry": txt(w.entry, "{:,.2f}"), "Exit": txt(w.exit, "{:,.2f}"), "Result (bp)": txt(w.bp, "{:+.0f}")})
+                         "Amount (₹)": txt(pd.Series(amt, index=w.index), "{:,.0f}"), "Shares": txt(w.qty, "{:,.0f}"),
+                         "Entry": txt(w.entry, "{:,.2f}"), "Exit": txt(w.exit, "{:,.2f}"), "Result (bp)": txt(w.bp, "{:+.0f}"),
+                         "P&L (₹)": txt(w.pnl.where(w.exit.notna()), "{:+,.0f}")})
     st.dataframe(show.style.map(_color_bp, subset=["Result (bp)"]), hide_index=True, use_container_width=True)
+    st.caption(f"Plan: {len(w)} stocks x ₹{amt:,.0f} each. Shares use the entry price once recorded, otherwise the last close "
+               f"(buy at the next trading day 09:20). Invested ₹{w.inv.sum():,.0f}"
+               + (f"; month P&L ₹{w.pnl.sum():+,.0f} ({w.pnl.sum() / cap * 100:+.2f}% of ₹{cap:,.0f}), before costs." if w.exit.notna().all() and len(w) else "."))
     nt = w.note.dropna()
     if len(nt) and nt.iloc[0]:
         st.caption(f"Note: {nt.iloc[0]}")
     s_ = stt[stt.mon_day == msel]
-    if len(s_):
+    if len(s_) and msel in lbn.index:
         r = s_.iloc[0]
-        st.caption(f"{r.entry_day} to {r.exit_day}: top 20 {r.list_bp:+.0f} bp, all F&O stocks {r.mkt_bp:+.0f} bp, "
-                   f"difference {r.list_bp - r.mkt_bp:+.0f} bp (before costs)")
+        st.caption(f"{r.entry_day} to {r.exit_day}: {topn.lower()} {lbn[msel]:+.0f} bp, all F&O stocks {r.mkt_bp:+.0f} bp, "
+                   f"difference {lbn[msel] - r.mkt_bp:+.0f} bp (before costs)")
     elif w.entry.notna().any():
         st.caption(f"Open since {w.entry_day.dropna().iloc[0]}; exits at the first trading day of next month 09:20.")
     else:
         st.caption("Waiting for entry at the next trading day 09:20 (recorded after 15:50 that day).")
     with st.expander("History by month"):
         if len(stt):
-            g = pd.DataFrame({"List of": stt.mon_day, "From": stt.entry_day, "To": stt.exit_day, "Top 20 (bp)": stt.list_bp,
-                              "Market (bp)": stt.mkt_bp, "Difference (bp)": stt.list_bp - stt.mkt_bp})
-            st.dataframe(g.style.format({"Top 20 (bp)": "{:+.0f}", "Market (bp)": "{:+.0f}", "Difference (bp)": "{:+.0f}"})
+            s2 = stt[stt.mon_day.isin(lbn.index)].copy()
+            s2["lb"] = s2.mon_day.map(lbn)
+            g = pd.DataFrame({"List of": s2.mon_day, "From": s2.entry_day, "To": s2.exit_day, f"{topn} (bp)": s2.lb,
+                              "Market (bp)": s2.mkt_bp, "Difference (bp)": s2.lb - s2.mkt_bp,
+                              "P&L (₹)": s2.lb / 1e4 * cap})
+            st.dataframe(g.style.format({f"{topn} (bp)": "{:+.0f}", "Market (bp)": "{:+.0f}", "Difference (bp)": "{:+.0f}", "P&L (₹)": "{:+,.0f}"})
                          .map(_color_bp, subset=["Difference (bp)"]), hide_index=True, use_container_width=True)
         st.download_button("Download all monthly paper trades (CSV)", t.to_csv(index=False), "monthly_momentum_paper.csv", "text/csv")
 
