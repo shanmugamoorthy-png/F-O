@@ -1709,10 +1709,122 @@ def _wm_panel():
     return wmom.prep(data)
 
 
+@st.cache_resource
+def n5_state():
+    return {"running": False, "done": 0, "total": 0, "msg": "", "rows": 0, "errs": []}
+
+
+def n500_ids():
+    """NSE equity security ids of the Nifty 500 stocks (symbols from sectors.csv), from Dhan's public instrument list."""
+    import csv
+    want = set(sector_map())
+    r = requests.get("https://images.dhan.co/api-data/api-scrip-master.csv", stream=True, timeout=180)
+    rd = csv.reader(x.decode("utf-8", "ignore") for x in r.iter_lines())
+    hd = next(rd)
+    ix = {n: hd.index(n) for n in ("SEM_EXM_EXCH_ID", "SEM_SEGMENT", "SEM_SMST_SECURITY_ID", "SEM_TRADING_SYMBOL", "SEM_SERIES")}
+    top, out = max(ix.values()), {}
+    for row in rd:
+        if len(row) > top and row[ix["SEM_EXM_EXCH_ID"]] == "NSE" and row[ix["SEM_SEGMENT"]] == "E" and row[ix["SEM_SERIES"]] == "EQ" \
+                and row[ix["SEM_TRADING_SYMBOL"]] in want:
+            out[row[ix["SEM_TRADING_SYMBOL"]]] = row[ix["SEM_SMST_SECURITY_ID"]]
+    return out
+
+
+def n500_job(years=5):
+    """Research download: daily open / close / volume of every Nifty 500 stock (one Dhan request per stock and year)."""
+    import n500
+    h = n5_state()
+    h.update(running=True, done=0, total=0, msg="looking up Nifty 500 stocks...", rows=0, errs=[])
+    try:
+        ids = n500_ids()
+        with LOCK:
+            c = db()
+            c.execute("CREATE TABLE IF NOT EXISTS n500d(sym TEXT, day TEXT, o REAL, c REAL, v REAL, PRIMARY KEY(sym, day))")
+            c.commit()
+            c.close()
+        today = datetime.now(IST).date()
+        wins, a0 = [], today - timedelta(days=int(years * 365.25))
+        while a0 <= today:
+            wins.append((a0, min(a0 + timedelta(days=364), today + timedelta(days=1))))
+            a0 += timedelta(days=365)
+        h["total"], bad, n = len(ids) * len(wins), 0, 0
+        for sy, sid in ids.items():
+            for a, b in wins:
+                n += 1
+                h["done"], h["msg"] = n, f"{n}/{h['total']} requests ({sy}), {len(ids)} stocks found"
+                body = {"securityId": sid, "exchangeSegment": "NSE_EQ", "instrument": "EQUITY", "expiryCode": 0, "oi": False,
+                        "fromDate": a.strftime("%Y-%m-%d"), "toDate": b.strftime("%Y-%m-%d")}
+                try:
+                    rows = n500.parse_daily(hist_post(body, path="/charts/historical"))
+                    if rows:
+                        with LOCK:
+                            c = db()
+                            c.executemany("INSERT OR REPLACE INTO n500d VALUES(?,?,?,?,?,?)", [(sy,) + r for r in rows])
+                            c.commit()
+                            c.close()
+                        h["rows"] += len(rows)
+                    bad = 0
+                except Exception as e:
+                    bad += 1
+                    if len(h["errs"]) < 5:
+                        h["errs"].append(f"{sy} {a}: {str(e)[:160]}")
+                    if "401" in str(e) or "DH-906" in str(e) or bad >= 40:
+                        h["msg"] = "stopped: token problem or too many errors in a row"
+                        return
+                time.sleep(0.25)
+        h["msg"] = "finished"
+    except Exception as e:
+        h["msg"] = f"failed: {e}"
+    finally:
+        h["running"] = False
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
-def _wm_run(n, liq_top, slip, lookback, period="week"):
+def _n5_panel():
     import wmom
-    days, syms, O, C, TV = _wm_panel()
+    with LOCK:
+        c = db()
+        try:
+            rows = c.execute("SELECT sym, day, o, c, v FROM n500d ORDER BY sym, day").fetchall()
+        except Exception:
+            rows = []
+        c.close()
+    if not rows:
+        return [], [], np.empty((0, 0)), np.empty((0, 0)), np.empty((0, 0))
+    df = pd.DataFrame(rows, columns=["sym", "day", "o", "c", "v"])
+    data = {}
+    for sy, g in df.groupby("sym"):
+        if len(g) >= 250:
+            data[sy] = (g.day.tolist(), g.o.to_numpy(float), g.c.to_numpy(float), (g.c * g.v).to_numpy(float))
+    return wmom.prep(data)
+
+
+@st.fragment(run_every=10)
+def n5_box():
+    h = n5_state()
+    with LOCK:
+        c = db()
+        try:
+            cnt = c.execute("SELECT COUNT(*), COUNT(DISTINCT sym), MIN(day), MAX(day) FROM n500d").fetchone()
+        except Exception:
+            cnt = (0, 0, None, None)
+        c.close()
+    st.caption(f"Nifty 500 daily history stored: {cnt[1]} stocks, {cnt[0]:,} stock-days" + (f" ({cnt[2]} to {cnt[3]})" if cnt[0] else "")
+               + (f". {'Running' if h['running'] else 'Last run'}: {h['msg']}" if h["msg"] else "."))
+    for e in h["errs"]:
+        st.caption("note: " + e)
+    if not h["running"] and st.button("Download Nifty 500 daily history (5 years, about 15 minutes)", key="n5_dl"):
+        h["msg"] = "starting..."
+        threading.Thread(target=n500_job, args=(5,), daemon=True).start()
+        st.rerun(scope="fragment")
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _wm_run(n, liq_top, slip, lookback, period="week", universe="F&O"):
+    import wmom
+    days, syms, O, C, TV = _n5_panel() if universe == "Nifty 500" else _wm_panel()
+    if not len(days):
+        return {}, [], 0
     return wmom.report(days, syms, O, C, TV, n=n, liq_top=liq_top, slip=slip, lookback=lookback, period=period), days, len(syms)
 
 
@@ -1724,6 +1836,11 @@ def wmom_tab():
                "close. 'Excess' = the picks minus the average of all F&O stocks that week. The rules are fixed, nothing is fitted; the six lookbacks "
                f"are all shown so none is cherry-picked. Futures cost {wmom.COST_FUT:.0f} bp round trip per leg per week. Splits and bonuses are dropped. "
                "Research, not advice.")
+    uni = st.radio("Stocks", ["F&O", "Nifty 500"], horizontal=True, key="wm_uni",
+                   help="Nifty 500 uses daily prices (Dhan daily history, about 5 years) and needs the download below once. Today's index list is used, "
+                        "so stocks that were dropped or delisted are missing: results look better than they would have in real time.")
+    if uni == "Nifty 500":
+        n5_box()
     per = st.radio("Holding period", ["Weekly", "Monthly"], horizontal=True, key="wm_per",
                    help="Monthly: decide on the month's last trading day, buy the next month's first open (09:20), sell the month after's first open.")
     period = "month" if per == "Monthly" else "week"
@@ -1733,20 +1850,25 @@ def wmom_tab():
                       help="'Skip last' leaves out the most recent period (12-1 = classic momentum).")
     n = c2.selectbox("Stocks long / short", [5, 10, 15, 20], index=1, key="wm_n")
     c3, c4 = st.columns(2)
-    liq = c3.selectbox("Stocks allowed", ["All F&O", "100 most liquid", "50 most liquid"], index=1, key="wm_liq")
+    liq_opts = ["All 500", "300 most liquid", "150 most liquid"] if uni == "Nifty 500" else ["All F&O", "100 most liquid", "50 most liquid"]
+    liq = c3.selectbox("Stocks allowed", liq_opts, index=1, key="wm_liq_" + uni)
     slip = c4.selectbox("Extra slippage (bp per round trip per leg)", [0, 5, 10, 15], index=2, key="wm_slip")
-    liq_top = {"All F&O": 0, "100 most liquid": 100, "50 most liquid": 50}[liq]
+    liq_top = {"All F&O": 0, "All 500": 0, "100 most liquid": 100, "50 most liquid": 50, "300 most liquid": 300, "150 most liquid": 150}[liq]
     go = st.button("Run momentum test", key="wm_go")
     if go:
         _wm_panel.clear()
+        _n5_panel.clear()
         _wm_run.clear()
     if go or st.session_state.get("wm_ran"):
         st.session_state["wm_ran"] = True
         try:
             with st.spinner("Reading the stored history and testing..."):
-                r, days, ns = _wm_run(int(n), liq_top, float(slip), lb, period)
+                r, days, ns = _wm_run(int(n), liq_top, float(slip), lb, period, uni)
         except Exception as e:
             st.error(f"Test failed: {e}")
+            return
+        if not ns:
+            st.info("No stored daily history for this universe yet: use the download button above first.")
             return
         if "summary" not in r:
             st.info("Not enough stored history for this lookback yet.")
