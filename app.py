@@ -1759,7 +1759,7 @@ def n500_job(years=5):
                     if rows:
                         with LOCK:
                             c = db()
-                            c.executemany("INSERT OR REPLACE INTO n500d VALUES(?,?,?,?,?,?)", [(sy,) + r for r in rows])
+                            c.executemany("INSERT OR REPLACE INTO n500d VALUES(?,?,?,?,?)", [(sy,) + r for r in rows])
                             c.commit()
                             c.close()
                         h["rows"] += len(rows)
