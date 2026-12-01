@@ -1796,8 +1796,8 @@ def _pat_component():
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def _pat_data():
-    """{sym: (days, X)}: the last ~13 months of stored 5-min closes, X = (days, 75) float array."""
-    cut = (datetime.now(IST).date() - timedelta(days=400)).strftime("%Y-%m-%d")
+    """{sym: (days, X)}: up to the last ~3 years of stored 5-min closes, X = (days, 75) float32 array."""
+    cut = (datetime.now(IST).date() - timedelta(days=1100)).strftime("%Y-%m-%d")
     with LOCK:
         c = db()
         try:
@@ -1811,7 +1811,7 @@ def _pat_data():
         if len(a) >= 75:
             tmp.setdefault(sy, ([], []))
             tmp[sy][0].append(day)
-            tmp[sy][1].append(a[:75].astype("float64"))
+            tmp[sy][1].append(a[:75])
     return {sy: (d, np.vstack(x)) for sy, (d, x) in tmp.items() if len(d) >= 30}
 
 
@@ -1839,11 +1839,11 @@ def pattern_tab():
     st.caption("Draw with your finger. Preset shapes can be redrawn over: Clear first. Several strokes are joined left to right.")
     c1, c2 = st.columns(2)
     tf = c1.radio("Timeframe", list(P.TF_BARS), index=1, horizontal=True, key="pat_tf")
-    W = c2.slider("Pattern length (candles)", 10, 180 if tf == "1 day" else 120, 30, key="pat_W")
+    W = c2.slider("Pattern length (candles)", 10, 500 if tf == "1 day" else 120, 30, key="pat_W")
     mode = st.radio("Look for", ["Forming now (ends at the latest candle)", "Anywhere in the last days"], key="pat_mode")
     look = None
     if mode.startswith("Anywhere"):
-        look = st.slider("Last how many days" if tf != "1 day" else "Last how many candles", 3, 120 if tf != "1 day" else 250, 20, key="pat_look")
+        look = st.slider("Last how many days" if tf != "1 day" else "Last how many candles", 3, 120 if tf != "1 day" else 500, 20, key="pat_look")
         if tf != "1 day":
             look = look * len(P.tf_index(tf))
     with st.expander("More filters"):
