@@ -1887,10 +1887,10 @@ def pattern_tab():
             else:
                 st.markdown(f"**{len(ev)} past matches in {ev.sym.nunique()} stocks** ({tf_t} candles, win = price {'up' if side_t.startswith('Up') else 'down'})")
                 u = "candles" if tf_t != "1 day" else "days"
-                tb = pd.DataFrame({f"After": [f"{h} {u}" for h in sm_.horizon], "Matches": sm_.events, "Won": txt(sm_.win, "{:.0f}%"),
-                                   "Average": txt(sm_.avg, "{:+.2f}%"), "Median": txt(sm_.median, "{:+.2f}%"),
-                                   "Any stock, any day": txt(sm_.all_win, "{:.0f}%") + " / " + txt(sm_.all_avg, "{:+.2f}%"),
-                                   "Edge": txt(sm_.edge, "{:+.2f}%"), "t": txt(sm_.t, "{:.1f}")})
+                tb = pd.DataFrame({f"After": [f"{h} {u}" for h in sm_["horizon"]], "Matches": sm_["events"], "Won": txt(sm_["win"], "{:.0f}%"),
+                                   "Average": txt(sm_["avg"], "{:+.2f}%"), "Median": txt(sm_["median"], "{:+.2f}%"),
+                                   "Any stock, any day": txt(sm_["all_win"], "{:.0f}%") + " / " + txt(sm_["all_avg"], "{:+.2f}%"),
+                                   "Edge": txt(sm_["edge"], "{:+.2f}%"), "t": txt(sm_["t"], "{:.1f}")})
                 st.dataframe(tb, hide_index=True, use_container_width=True)
                 st.caption("Edge = average after the pattern minus the average of any stock on any day. As a rough guide, |t| above 2 means the edge is "
                            "unlikely to be pure luck, but matches in the same weeks are not independent (the whole market moves together), "
