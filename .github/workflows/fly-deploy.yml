@@ -17,8 +17,16 @@ jobs:
       - uses: superfly/flyctl-actions/setup-flyctl@master
       - name: Create app and disk (skipped if they exist)
         run: |
+          echo "Regions this account can use:"
+          flyctl platform regions || true
           flyctl apps create "$APP" || echo "app exists"
-          flyctl volumes list -a "$APP" | grep -q " data " || flyctl volumes create data --region bom --size 3 -a "$APP" -y
+          if flyctl volumes list -a "$APP" | grep -q " data "; then
+            echo "disk exists"
+          else
+            flyctl volumes create data --region bom --size 3 -a "$APP" -y \
+              || { echo "Mumbai refused, using Singapore"; flyctl volumes create data --region sin --size 3 -a "$APP" -y; }
+          fi
+          flyctl volumes list -a "$APP"
       - name: Set secrets
         env:
           DHAN_CLIENT_ID: ${{ secrets.DHAN_CLIENT_ID }}
@@ -38,4 +46,4 @@ jobs:
           fi
           [ -n "$args" ] && flyctl secrets set --stage -a "$APP" $args
           true
-      - run: flyctl deploy --remote-only --config deploy/fly/fly.toml --dockerfile deploy/fly/Dockerfile
+      - run: flyctl deploy --remote-only --primary-region "$(flyctl volumes list -a "$APP" --json | python3 -c 'import sys,json;print(json.load(sys.stdin)[0]["region"])')" --config deploy/fly/fly.toml --dockerfile deploy/fly/Dockerfile
