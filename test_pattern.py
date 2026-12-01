@@ -48,3 +48,28 @@ assert P.fill_day(X)[5, 0] == X[5, 4]
 r3 = P.scan({"A": ([f"d{i}" for i in range(80)], X)}, curve, "1 day", 30, True, False, 20, -1.0, 0.0, 5)
 assert len(r3) == 1
 print("pattern tests OK")
+
+# ---- track record: a shape that is always followed by a +10% rise must show a clear edge; random data must not ----
+def series_to_X(v):
+    return np.repeat(np.asarray(v)[:, None], 75, axis=1)
+
+
+pts = P.PRESETS["Double bottom"]
+shape = np.array([p[1] for p in pts])
+tr = {}
+for i in range(6):
+    v = 100 + np.cumsum(rng.normal(0, .3, 700))
+    for loc in (80, 220, 380, 540):
+        sh = np.interp(np.linspace(0, 1, 40), np.linspace(0, 1, len(shape)), shape)
+        base = v[loc]
+        v[loc:loc + 40] = base + sh * 6 + rng.normal(0, .05, 40)
+        v[loc + 40:loc + 51] = v[loc + 39] * np.linspace(1.0, 1.10, 11)
+        v[loc + 51:] += v[loc + 50] - v[loc + 51]
+    tr[f"T{i}"] = ([f"d{k}" for k in range(700)], series_to_X(v))
+ev, sm = P.track(tr, P.resample_curve(pts, 100), "1 day", 40, False, 0.95, 1.0, (5, 10, 20))
+assert len(ev) >= 15, len(ev)
+assert sm.loc[sm.horizon == 10, "win"].iloc[0] > 90 and sm.loc[sm.horizon == 10, "edge"].iloc[0] > 4, sm
+rnd = {f"R{i}": ([f"d{k}" for k in range(700)], series_to_X(100 + np.cumsum(rng.normal(0, .3, 700)))) for i in range(8)}
+ev2, sm2 = P.track(rnd, P.resample_curve(pts, 100), "1 day", 40, False, 0.9, 1.0, (5, 10, 20))
+assert abs(sm2.edge.dropna()).max() < 4 if len(ev2) > 3 else True
+print("track tests OK", len(ev), len(ev2))

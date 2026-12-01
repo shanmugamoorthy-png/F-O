@@ -158,3 +158,84 @@ PRESETS = {
     "Bear flag": _smooth([0, .3, .38, .5, .62, .75, .88, 1], [.95, .15, .2, .3, .26, .36, .32, .02]),
     "Falling wedge": _smooth([0, .12, .25, .4, .55, .7, .85, 1], [.95, .7, .85, .5, .65, .35, .45, .6]),
 }
+
+
+# ---------------- track record: what happened after past matches ----------------
+MAX_BARS = 6000          # intraday timeframes: use only the latest bars of each stock (keeps the scan fast)
+
+
+def window_scores(v, curve, W, min_amp=0.0):
+    """Match score of every window of length W in series v: (starts, scores) for windows with all prices known and enough height."""
+    n = len(v)
+    if n < W:
+        return np.array([], int), np.array([])
+    z = znorm(resample_curve_arr(curve, W))
+    if np.isnan(z).any():
+        return np.array([], int), np.array([])
+    win = np.lib.stride_tricks.sliding_window_view(v, W)
+    ok = np.isfinite(win).all(axis=1)
+    if not ok.any():
+        return np.array([], int), np.array([])
+    st = np.nonzero(ok)[0]
+    win = win[ok]
+    amp = (win.max(1) - win.min(1)) / np.abs(win.mean(1)) * 100
+    keep = amp >= min_amp
+    win, st = win[keep], st[keep]
+    if len(st) == 0:
+        return st, np.array([])
+    return st, (znorm(win) * z).mean(axis=1)
+
+
+def forward(v, e, h):
+    """Return of the price h candles after candle e (in %); NaN when there is not enough data after e."""
+    if e + h >= len(v) or not np.isfinite(v[e]) or not np.isfinite(v[e + h]) or v[e] <= 0:
+        return np.nan
+    return (v[e + h] / v[e] - 1) * 100
+
+
+def track(data, curve, tf="1 day", W=60, stretch=True, min_score=0.85, min_amp=1.0, horizons=(5, 10, 20), up=True, max_move=60.0):
+    """Every past match of the drawn shape (at most one per stock per pattern length, no overlapping matches) and what the price did
+    over the next `horizons` candles. Nothing after the match is used to find it, so there is no look-ahead.
+    Returns (events DataFrame, summary DataFrame). Summary compares with ALL windows of the same stocks (the ordinary drift)."""
+    Ws = sorted({max(8, int(round(W * f))) for f in ((0.85, 1.0, 1.15) if stretch else (1.0,))})
+    ev, base = [], {h: [] for h in horizons}
+    for sym, (days, X) in data.items():
+        v, d, b = to_tf(X, tf)
+        off = 0
+        if len(v) > MAX_BARS:
+            off = len(v) - MAX_BARS
+            v, d, b = v[off:], d[off:], b[off:]
+        for h in horizons:                                    # ordinary drift: a start every ~5 candles, any shape
+            r = np.array([forward(v, e, h) for e in range(0, len(v) - h, 5)])
+            base[h].append(r[np.isfinite(r) & (np.abs(r) <= max_move)])
+        found = []
+        for w in Ws:
+            st, sc = window_scores(v, curve, w, min_amp)
+            for k in np.argsort(-sc):
+                if sc[k] < min_score:
+                    break
+                e = int(st[k]) + w - 1
+                if all(abs(e - e2) >= w for _, e2, _ in found):       # best first, no two matches overlap
+                    found.append((float(sc[k]), e, w))
+        for sc_, e, w in found:
+            row = dict(sym=sym, day=days[d[e]], bar=int(b[e]), score=sc_, W=w)
+            for h in horizons:
+                row[f"r{h}"] = forward(v, e, h)
+            ev.append(row)
+    ev = pd.DataFrame(ev)
+    sign = 1.0 if up else -1.0
+    rows = []
+    for h in horizons:
+        bs = np.concatenate(base[h]) if base[h] else np.array([])
+        bs = sign * bs
+        if len(ev) and f"r{h}" in ev:
+            x = sign * ev[f"r{h}"].to_numpy()
+            x = x[np.isfinite(x) & (np.abs(x) <= max_move)]
+        else:
+            x = np.array([])
+        n = len(x)
+        t = (x.mean() - bs.mean()) / (x.std(ddof=1) / np.sqrt(n)) if n > 2 and x.std(ddof=1) > 0 and len(bs) else np.nan
+        rows.append(dict(horizon=h, events=n, win=(x > 0).mean() * 100 if n else np.nan, avg=x.mean() if n else np.nan,
+                         median=np.median(x) if n else np.nan, all_win=(bs > 0).mean() * 100 if len(bs) else np.nan,
+                         all_avg=bs.mean() if len(bs) else np.nan, edge=(x.mean() - bs.mean()) if n and len(bs) else np.nan, t=t))
+    return ev, pd.DataFrame(rows)

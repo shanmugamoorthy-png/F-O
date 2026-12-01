@@ -1867,6 +1867,36 @@ def pattern_tab():
                     nn = P.scan(data, curve, tf, W, stretch, look is None, look, -1.0, 0.0, 3)
                     near = ", ".join(f"{a} {b * 100:.0f}%" for a, b in zip(nn.sym, nn.score)) if len(nn) else "none (no usable price data in that range)"
                 ss["pat_res"] = (rr, curve, tf, near)
+    with st.expander("Track record: what happened after this pattern in the past"):
+        st.caption("Finds every past match of the drawn shape in the stored history (best match per stock, no overlaps) and shows what the "
+                   "price did afterwards, against the ordinary drift of the same stocks. No future data is used to find a match. "
+                   "Uses the timeframe, length and filters above.")
+        side = st.radio("Count a win when the price goes", ["Up (bullish pattern)", "Down (bearish pattern)"], horizontal=True, key="pat_side")
+        if st.button("Show track record", key="pat_trk_go"):
+            curve_t = P.resample_curve(pts, 100) if pts else None
+            if curve_t is None:
+                st.warning("Draw a shape first (or pick a ready shape).")
+            else:
+                with st.spinner("Checking every stock's history..."):
+                    ss["pat_trk"] = (*P.track(data, curve_t, tf, W, stretch, min_score, amp, (5, 10, 20), side.startswith("Up")), tf, side)
+        trk = ss.get("pat_trk")
+        if trk:
+            ev, sm_, tf_t, side_t = trk
+            if ev.empty:
+                st.info("No past matches at this minimum match. Lower it (for example 0.75) or draw the shape more simply.")
+            else:
+                st.markdown(f"**{len(ev)} past matches in {ev.sym.nunique()} stocks** ({tf_t} candles, win = price {'up' if side_t.startswith('Up') else 'down'})")
+                u = "candles" if tf_t != "1 day" else "days"
+                tb = pd.DataFrame({f"After": [f"{h} {u}" for h in sm_.horizon], "Matches": sm_.events, "Won": txt(sm_.win, "{:.0f}%"),
+                                   "Average": txt(sm_.avg, "{:+.2f}%"), "Median": txt(sm_.median, "{:+.2f}%"),
+                                   "Any stock, any day": txt(sm_.all_win, "{:.0f}%") + " / " + txt(sm_.all_avg, "{:+.2f}%"),
+                                   "Edge": txt(sm_.edge, "{:+.2f}%"), "t": txt(sm_.t, "{:.1f}")})
+                st.dataframe(tb, hide_index=True, use_container_width=True)
+                st.caption("Edge = average after the pattern minus the average of any stock on any day. As a rough guide, |t| above 2 means the edge is "
+                           "unlikely to be pure luck, but matches in the same weeks are not independent (the whole market moves together), "
+                           "so be more careful than the number suggests. Splits and bonuses beyond 60% are ignored. Try a few different "
+                           "settings and the best-looking one is probably luck.")
+                st.download_button("Download every past match (CSV)", ev.to_csv(index=False), "pattern_matches.csv", "text/csv", key="pat_dl")
     res = ss.get("pat_res")
     if not res:
         return
