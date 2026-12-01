@@ -16,3 +16,8 @@ Data: the SQLite file is `/data/fno.db` on Render. 5-minute history can be downl
 Copy: in the Render Shell run `sqlite3 /data/fno.db ".backup /tmp/b.db" && gzip /tmp/b.db`, move /tmp/b.db.gz to your computer
 (for example with `render ssh` + scp), then `fly ssh sftp shell --app shan-f-o` and `put b.db.gz /data/` , `gunzip` it as /data/fno.db
 with the app stopped (`fly machine stop`).
+
+## Phone-friendly route (no terminal)
+1. Fly dashboard, Tokens, create an organization token. Copy it.
+2. GitHub repo, Settings, Secrets and variables, Actions, New repository secret. Add: FLY_API_TOKEN, DHAN_CLIENT_ID, DHAN_PIN, DHAN_TOTP_SECRET (and TG_TOKEN, TG_CHAT_ID, used only when the Telegram box is ticked).
+3. Actions tab, "Deploy to Fly.io (Mumbai)", Run workflow. Leave the Telegram box off for the first run.

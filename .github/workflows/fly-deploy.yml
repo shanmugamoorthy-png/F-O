@@ -1,12 +1,41 @@
 name: Deploy to Fly.io (Mumbai)
 on:
   workflow_dispatch:        # manual only: Render keeps deploying from main as before
+    inputs:
+      telegram:
+        description: "Also give this Fly copy the Telegram keys (turn on only when Render is switched off)"
+        type: boolean
+        default: false
+env:
+  APP: shan-f-o
+  FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
 jobs:
   deploy:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: superfly/flyctl-actions/setup-flyctl@master
-      - run: flyctl deploy --remote-only --config deploy/fly/fly.toml --dockerfile deploy/fly/Dockerfile
+      - name: Create app and disk (skipped if they exist)
+        run: |
+          flyctl apps create "$APP" || echo "app exists"
+          flyctl volumes list -a "$APP" | grep -q " data " || flyctl volumes create data --region bom --size 3 -a "$APP" -y
+      - name: Set secrets
         env:
-          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          DHAN_CLIENT_ID: ${{ secrets.DHAN_CLIENT_ID }}
+          DHAN_PIN: ${{ secrets.DHAN_PIN }}
+          DHAN_TOTP_SECRET: ${{ secrets.DHAN_TOTP_SECRET }}
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          WITH_TG: ${{ inputs.telegram }}
+        run: |
+          args=""
+          [ -n "$DHAN_CLIENT_ID" ] && args="$args DHAN_CLIENT_ID=$DHAN_CLIENT_ID"
+          [ -n "$DHAN_PIN" ] && args="$args DHAN_PIN=$DHAN_PIN"
+          [ -n "$DHAN_TOTP_SECRET" ] && args="$args DHAN_TOTP_SECRET=$DHAN_TOTP_SECRET"
+          if [ "$WITH_TG" = "true" ]; then
+            [ -n "$TG_TOKEN" ] && args="$args TG_TOKEN=$TG_TOKEN"
+            [ -n "$TG_CHAT_ID" ] && args="$args TG_CHAT_ID=$TG_CHAT_ID"
+          fi
+          [ -n "$args" ] && flyctl secrets set --stage -a "$APP" $args
+          true
+      - run: flyctl deploy --remote-only --config deploy/fly/fly.toml --dockerfile deploy/fly/Dockerfile
