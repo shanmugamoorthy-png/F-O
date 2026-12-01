@@ -109,7 +109,7 @@ def resample_curve_arr(curve, W):
 def scan(data, curve, tf="15 min", W=30, stretch=True, last_only=True, lookback=None, min_score=0.8, min_amp=0.5, top=20):
     """data = {sym: (days, X)} with X (ndays, 75) closes. curve = drawn y values (any length, y up).
     Returns a DataFrame (best match per stock) sorted by score: sym, score, W, start/end (day, bar), move %."""
-    Ws = sorted({max(8, int(round(W * f))) for f in ((0.75, 1.0, 1.35) if stretch else (1.0,))})
+    Ws = sorted({max(8, int(round(W * f))) for f in ((0.85, 1.0, 1.15) if stretch else (1.0,))})
     rows = []
     for sym, (days, X) in data.items():
         v, d, b = to_tf(X, tf)
