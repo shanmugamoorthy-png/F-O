@@ -1839,7 +1839,7 @@ def pattern_tab():
     st.caption("Draw with your finger. Preset shapes can be redrawn over: Clear first. Several strokes are joined left to right.")
     c1, c2 = st.columns(2)
     tf = c1.radio("Timeframe", list(P.TF_BARS), index=1, horizontal=True, key="pat_tf")
-    W = c2.slider("Pattern length (candles)", 10, 120, 30, key="pat_W")
+    W = c2.slider("Pattern length (candles)", 10, 180 if tf == "1 day" else 120, 30, key="pat_W")
     mode = st.radio("Look for", ["Forming now (ends at the latest candle)", "Anywhere in the last days"], key="pat_mode")
     look = None
     if mode.startswith("Anywhere"):
