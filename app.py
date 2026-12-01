@@ -1279,7 +1279,7 @@ def _drop_n500d():
 
 
 _drop_n500d()
-tab1, tab2, tab4, tab5, tab6, tab3 = st.tabs(["Intraday alerts", "Weekly swing list", "Monthly momentum", "BTST losers", "Momentum test", "Settings & data"])
+tab1, tab2, tab4, tab5, tab6, tab7, tab3 = st.tabs(["Intraday alerts", "Weekly swing list", "Monthly momentum", "BTST losers", "Momentum test", "Pattern finder", "Settings & data"])
 
 
 @st.fragment
@@ -1784,6 +1784,131 @@ def wmom_tab():
         st.caption("Look at 'net after cost, t' (about 2 or more is needed) and whether the recent years agree with the full period.")
 
 
+# ======================= Pattern finder: draw a shape, find F&O stocks whose chart looks like it =======================
+_PAT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pat_canvas")
+
+
+@st.cache_resource
+def _pat_component():
+    import streamlit.components.v1 as components
+    return components.declare_component("pat_canvas", path=_PAT_DIR)
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _pat_data():
+    """{sym: (days, X)}: the last ~13 months of stored 5-min closes, X = (days, 75) float array."""
+    cut = (datetime.now(IST).date() - timedelta(days=400)).strftime("%Y-%m-%d")
+    with LOCK:
+        c = db()
+        try:
+            rows = c.execute("SELECT sym, day, b FROM fnod WHERE day >= ? ORDER BY sym, day", (cut,)).fetchall()
+        except Exception:
+            rows = []
+        c.close()
+    tmp = {}
+    for sy, day, b in rows:
+        a = np.frombuffer(b, np.float32)
+        if len(a) >= 75:
+            tmp.setdefault(sy, ([], []))
+            tmp[sy][0].append(day)
+            tmp[sy][1].append(a[:75].astype("float64"))
+    return {sy: (d, np.vstack(x)) for sy, (d, x) in tmp.items() if len(d) >= 30}
+
+
+@st.fragment
+def pattern_tab():
+    import pattern as P
+    st.caption("Draw any price shape (double top, double bottom, your own idea). The app compares it with the chart of every F&O stock "
+               "and lists the ones that look most like it. Only the shape counts, not the price level or the size of the move. "
+               "Research tool, not a buy or sell signal.")
+    data = _pat_data()
+    if not data:
+        st.info("No stored 5-minute history yet. Download it first in the Settings & data tab.")
+        return
+    ss = st.session_state
+    ss.setdefault("pat_nonce", 0)
+    ss.setdefault("pat_init", [])
+    names = ["(draw my own)"] + list(P.PRESETS)
+    pick = st.selectbox("Start from a ready shape, or draw your own", names, key="pat_preset")
+    if ss.get("pat_last") != pick:
+        ss["pat_last"] = pick
+        if pick in P.PRESETS:
+            ss["pat_init"] = P.PRESETS[pick]
+            ss["pat_nonce"] += 1
+    pts = _pat_component()(init=ss["pat_init"], nonce=ss["pat_nonce"], key="pat_canvas", default=None)
+    st.caption("Draw with your finger. Preset shapes can be redrawn over: Clear first. Several strokes are joined left to right.")
+    c1, c2 = st.columns(2)
+    tf = c1.radio("Timeframe", list(P.TF_BARS), index=1, horizontal=True, key="pat_tf")
+    W = c2.slider("Pattern length (candles)", 10, 120, 30, key="pat_W")
+    mode = st.radio("Look for", ["Forming now (ends at the latest candle)", "Anywhere in the last days"], key="pat_mode")
+    look = None
+    if mode.startswith("Anywhere"):
+        look = st.slider("Last how many days" if tf != "1 day" else "Last how many candles", 3, 120 if tf != "1 day" else 250, 20, key="pat_look")
+        if tf != "1 day":
+            look = look * len(P.tf_index(tf))
+    with st.expander("More filters"):
+        m1, m2 = st.columns(2)
+        min_score = m1.slider("Minimum match", 0.50, 0.99, 0.85, 0.01, key="pat_min")
+        top = m2.slider("Most stocks to show", 5, 40, 15, key="pat_top")
+        stretch = st.checkbox("Allow the pattern to be a bit shorter or longer", True, key="pat_str")
+        amp = st.slider("Ignore flat charts: minimum height of the pattern (%)", 0.0, 10.0, 1.0, 0.5, key="pat_amp")
+    go_ = st.button("Find stocks", type="primary", key="pat_go")
+    last_day = max(v[0][-1] for v in data.values())
+    st.caption(f"{len(data)} F&O stocks, stored data up to {last_day}.")
+    if go_:
+        curve = P.resample_curve(pts, 100) if pts else None
+        if curve is None:
+            st.warning("Draw a shape first (or pick a ready shape).")
+        else:
+            with st.spinner("Comparing with every stock..."):
+                ss["pat_res"] = (P.scan(data, curve, tf, W, stretch, look is None, look, min_score, amp, top), curve, tf)
+    res = ss.get("pat_res")
+    if not res:
+        return
+    r, curve, tf_ = res
+    if r.empty:
+        st.info("No stock matches that well. Lower the minimum match, or draw the shape more simply.")
+        return
+    sm = sectors_cached()
+    m = P.TF_BARS[tf_]
+
+    def lab(d, b):
+        return d[5:] if tf_ == "1 day" else f"{d[5:]} {P.bar_time(b)}"
+    show = pd.DataFrame({"Stock": r.sym, "Match": (r.score * 100).round(0).astype(int).astype(str) + "%", "Sector": r.sym.map(sm).fillna(""),
+                         "From": [lab(d, b) for d, b in zip(r.d0, r.b0)], "To": [lab(d, b) for d, b in zip(r.d1, r.b1)],
+                         "Candles": r.W, "Change": txt(r.move, "{:+.1f}%")})
+    st.markdown(f"**{len(r)} stocks look like your pattern** ({tf_} candles; From and To are candle closes)")
+    st.dataframe(show, hide_index=True, use_container_width=True)
+    sym = st.selectbox("Candle chart", list(r.sym), key="pat_sym")
+    row = r[r.sym == sym].iloc[0]
+    days, X = data[sym]
+    v, dn, bn = P.to_tf(X, tf_)
+    win = v[int(row.s): int(row.e) + 1]
+    z = P.znorm(win)
+    zc = P.znorm(P.resample_curve_arr(curve, len(win)))
+    st.line_chart(pd.DataFrame({"Your drawing": zc, sym: z}), height=200)
+    st.caption("Both lines are rescaled to the same height, so you can see how close the shapes are.")
+    try:
+        ids = ids_cached()
+        d0 = datetime.strptime(row.d0, "%Y-%m-%d").date() - timedelta(days=30 if tf_ == "1 day" else 3)
+        raw = range_5m(ids[sym], d0.strftime("%Y-%m-%d"), row.d1)
+        if raw.empty:
+            raise ValueError("no candles returned")
+        tfv = "D" if tf_ == "1 day" else m * 5
+
+        def key_of(d, b):
+            return bar_key(datetime.strptime(d, "%Y-%m-%d") + timedelta(hours=9, minutes=15 + 5 * int(b)), tfv)
+        out = resample(raw, tfv)
+        marks = [{"key": key_of(row.d0, row.b0), "p": float(v[int(row.s)]), "text": "start", "shape": "triangle-up"},
+                 {"key": key_of(row.d1, row.b1), "p": float(v[int(row.e)]), "text": "end", "shape": "square"}]
+        show_candles(out, marks)
+    except Exception as e:
+        st.caption(f"Live candles not available ({str(e)[:100]}). Showing stored closes.")
+        pad = max(0, int(row.s) - 20)
+        st.line_chart(pd.Series(v[pad: int(row.e) + 1], name=sym), height=260)
+
+
+
 with tab1:
     intraday_tab()
 with tab2:
@@ -1794,6 +1919,8 @@ with tab5:
     btst_tab()
 with tab6:
     wmom_tab()
+with tab7:
+    pattern_tab()
 with tab3:
     settings_tab()
 

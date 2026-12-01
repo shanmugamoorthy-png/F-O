@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<style>
+  html, body { margin: 0; padding: 0; background: transparent; font-family: sans-serif; }
+  #wrap { position: relative; width: 100%; }
+  canvas { width: 100%; height: 280px; display: block; border: 1px solid #8884; border-radius: 8px; touch-action: none; background: #8881; }
+  #bar { display: flex; gap: 8px; margin-top: 6px; align-items: center; }
+  button { padding: 8px 14px; border-radius: 8px; border: 1px solid #8886; background: #8882; color: inherit; font-size: 15px; }
+  #hint { font-size: 13px; opacity: .7; }
+</style></head>
+<body>
+<div id="wrap"><canvas id="c"></canvas>
+<div id="bar"><button id="clr">Clear</button><button id="und">Undo stroke</button><span id="hint">Draw the price shape with your finger, left to right</span></div></div>
+<script>
+const send = (type, data) => window.parent.postMessage(Object.assign({isStreamlitMessage: true, type: type}, data), "*");
+const cv = document.getElementById("c"), ctx = cv.getContext("2d");
+let strokes = [], cur = null, lastNonce = null, W = 0, H = 0;
+
+function size() {
+  const r = cv.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
+  W = r.width; H = r.height;
+  cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  draw();
+}
+function draw() {
+  ctx.clearRect(0, 0, W, H);
+  ctx.strokeStyle = "#8883"; ctx.lineWidth = 1;
+  for (let i = 1; i < 4; i++) { ctx.beginPath(); ctx.moveTo(0, H * i / 4); ctx.lineTo(W, H * i / 4); ctx.stroke(); }
+  for (let i = 1; i < 6; i++) { ctx.beginPath(); ctx.moveTo(W * i / 6, 0); ctx.lineTo(W * i / 6, H); ctx.stroke(); }
+  ctx.strokeStyle = "#2563eb"; ctx.lineWidth = 4; ctx.lineCap = "round"; ctx.lineJoin = "round";
+  const all = cur ? strokes.concat([cur]) : strokes;
+  for (const s of all) {
+    if (!s.length) continue;
+    ctx.beginPath();
+    s.forEach((p, i) => { const x = p[0] * W, y = (1 - p[1]) * H; i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); });
+    if (s.length === 1) { ctx.lineTo(s[0][0] * W + 0.1, (1 - s[0][1]) * H); }
+    ctx.stroke();
+  }
+}
+function emit() {
+  // one curve: all strokes joined, sorted left to right, at most 150 points; y is up (0..1)
+  let pts = [].concat(...strokes);
+  pts.sort((a, b) => a[0] - b[0]);
+  if (pts.length > 150) { const k = pts.length / 150; pts = Array.from({length: 150}, (_, i) => pts[Math.floor(i * k)]); }
+  send("streamlit:setComponentValue", {value: pts.map(p => [Math.round(p[0] * 1e4) / 1e4, Math.round(p[1] * 1e4) / 1e4]), dataType: "json"});
+}
+function pos(e) {
+  const r = cv.getBoundingClientRect();
+  return [Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)), Math.min(1, Math.max(0, 1 - (e.clientY - r.top) / r.height))];
+}
+cv.addEventListener("pointerdown", e => { cv.setPointerCapture(e.pointerId); cur = [pos(e)]; draw(); e.preventDefault(); });
+cv.addEventListener("pointermove", e => { if (cur) { cur.push(pos(e)); draw(); e.preventDefault(); } });
+const end = e => { if (cur) { strokes.push(cur); cur = null; draw(); emit(); } };
+cv.addEventListener("pointerup", end); cv.addEventListener("pointercancel", end);
+document.getElementById("clr").onclick = () => { strokes = []; draw(); emit(); };
+document.getElementById("und").onclick = () => { strokes.pop(); draw(); emit(); };
+
+window.addEventListener("message", e => {
+  if (!e.data || e.data.type !== "streamlit:render") return;
+  const a = e.data.args || {};
+  if (a.nonce !== undefined && a.nonce !== lastNonce) {          // a preset shape was chosen: show it (and report it) once
+    lastNonce = a.nonce;
+    if (a.init && a.init.length) { strokes = [a.init]; draw(); emit(); }
+  }
+});
+window.addEventListener("resize", size);
+send("streamlit:componentReady", {apiVersion: 1});
+send("streamlit:setFrameHeight", {height: 350});
+size();
+</script></body></html>
