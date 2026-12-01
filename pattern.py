@@ -23,10 +23,26 @@ def tf_index(tf):
     return np.array(idx)
 
 
+def fill_day(X):
+    """Bars with no price (e.g. after 15:15 since the closing auction began, or a missed bar) take the last known price of that day,
+    and a gap at the start of the day takes the first known one. Days with no price at all stay empty."""
+    X = np.array(X, dtype="float64")
+    X[~np.isfinite(X) | (X <= 0)] = np.nan
+    n = X.shape[1]
+    ok = np.isfinite(X)
+    last = np.maximum.accumulate(np.where(ok, np.arange(n), -1), axis=1)
+    rows = np.arange(X.shape[0])[:, None]
+    out = np.where(last >= 0, X[rows, np.maximum(last, 0)], np.nan)
+    first = np.where(ok.any(1), ok.argmax(1), 0)
+    lead = np.isnan(out) & ok.any(1)[:, None]
+    out[lead] = np.broadcast_to(X[np.arange(X.shape[0]), first][:, None], X.shape)[lead]
+    return out
+
+
 def to_tf(X, tf):
     """X = (days, 75) closes -> (values, day_no, bar_no), flat arrays in time order (bar_no = 5-min bar index that ends the candle)."""
     ix = tf_index(tf)
-    v = X[:, ix].astype("float64")
+    v = fill_day(X)[:, ix]
     d = np.repeat(np.arange(X.shape[0]), len(ix))
     b = np.tile(ix, X.shape[0])
     return v.ravel(), d, b

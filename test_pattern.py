@@ -38,4 +38,13 @@ assert list(P.tf_index("1 day")) == [74]
 # NaN windows are skipped, no crash
 X = np.full((5, 75), np.nan)
 assert P.scan({"N": (list("abcde"), X)}, curve, "5 min", 30, True, True, None, 0.0, 0.0, 5).empty
+# the last 3 bars of every day missing (closing auction): daily candles must still work
+X = 100 + np.cumsum(rng.normal(0, .05, (80, 75)).ravel()).reshape(80, 75)
+X[:, 72:] = np.nan
+X[5, :4] = np.nan
+v, d, b = P.to_tf(X, "1 day")
+assert np.isfinite(v).all() and len(v) == 80
+assert P.fill_day(X)[5, 0] == X[5, 4]
+r3 = P.scan({"A": ([f"d{i}" for i in range(80)], X)}, curve, "1 day", 30, True, False, 20, -1.0, 0.0, 5)
+assert len(r3) == 1
 print("pattern tests OK")

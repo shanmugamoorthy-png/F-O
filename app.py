@@ -1861,13 +1861,19 @@ def pattern_tab():
             st.warning("Draw a shape first (or pick a ready shape).")
         else:
             with st.spinner("Comparing with every stock..."):
-                ss["pat_res"] = (P.scan(data, curve, tf, W, stretch, look is None, look, min_score, amp, top), curve, tf)
+                rr = P.scan(data, curve, tf, W, stretch, look is None, look, min_score, amp, top)
+                near = None
+                if rr.empty:                                  # say how close the best stock was, so the filter can be set sensibly
+                    nn = P.scan(data, curve, tf, W, stretch, look is None, look, -1.0, 0.0, 3)
+                    near = ", ".join(f"{a} {b * 100:.0f}%" for a, b in zip(nn.sym, nn.score)) if len(nn) else "none (no usable price data in that range)"
+                ss["pat_res"] = (rr, curve, tf, near)
     res = ss.get("pat_res")
     if not res:
         return
-    r, curve, tf_ = res
+    r, curve, tf_, near = res
     if r.empty:
-        st.info("No stock matches that well. Lower the minimum match, or draw the shape more simply.")
+        st.info("No stock matches that well. Lower the minimum match, or draw the shape more simply."
+                + (f" Closest right now: {near}." if near else ""))
         return
     sm = sectors_cached()
     m = P.TF_BARS[tf_]
