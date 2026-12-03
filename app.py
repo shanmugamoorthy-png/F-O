@@ -150,9 +150,14 @@ def token_refresh(force=False):
     ts_["tried"] = time.time()
     try:
         if AUTO_TOKEN:
-            r = requests.post("https://auth.dhan.co/app/generateAccessToken", timeout=20,
-                              params={"dhanClientId": CID, "pin": DHAN_PIN, "totp": _totp(DHAN_TOTP_SECRET)})
-            tok = _token_from(r.json()) if r.ok else ""
+            tok = ""
+            for _k, _dt in enumerate((0, -30, 30)):              # "Invalid TOTP" is often a few seconds of clock difference: also try the neighbouring 30 s codes
+                r = requests.post("https://auth.dhan.co/app/generateAccessToken", timeout=20,
+                                  params={"dhanClientId": CID, "pin": DHAN_PIN, "totp": _totp(DHAN_TOTP_SECRET, time.time() + _dt)})
+                tok = _token_from(r.json()) if r.ok else ""
+                if tok or "Invalid TOTP" not in r.text:
+                    break
+                time.sleep(2)
             if tok:
                 _token_store(tok, "new token generated")
             else:
