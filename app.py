@@ -21,7 +21,7 @@ TOKEN = os.getenv("DHAN_ACCESS_TOKEN")
 # Automatic daily token: set DHAN_PIN (6-digit Dhan PIN) and DHAN_TOTP_SECRET (the TOTP setup key) in Render.
 DHAN_PIN = os.environ.get("DHAN_PIN", "").strip()
 DHAN_TOTP_SECRET = os.environ.get("DHAN_TOTP_SECRET", "").replace(" ", "").strip()
-AUTO_TOKEN = bool(CID and DHAN_PIN and DHAN_TOTP_SECRET)
+AUTO_TOKEN = False   # automatic PIN + TOTP token removed on request: set DHAN_ACCESS_TOKEN by hand (it is renewed while still valid)
 HAVE_TOKEN = bool(TOKEN or AUTO_TOKEN)
 DB = os.getenv("DB_PATH", "fno.db")
 TG_TOKEN = os.environ.get("TG_TOKEN", "").strip().strip("\"'").strip()
