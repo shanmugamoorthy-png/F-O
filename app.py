@@ -969,7 +969,7 @@ def settings_tab():
         else:
             st.error(f"Failed: {info}")
     if st.button("Refresh Dhan token now", use_container_width=True,
-                 help="Generates a new Dhan token (needs DHAN_PIN and DHAN_TOTP_SECRET in Render). Use it when downloads say Invalid Token."):
+                 help="Renews the current Dhan token while it is still valid. If it has already expired, put a new DHAN_ACCESS_TOKEN into Render."):
         token_state()["tried"] = 0.0
         token_refresh(force=True)
         st.info(token_state()["msg"] or "No change.")
@@ -980,6 +980,32 @@ def settings_tab():
                 f"{k:>2}. {sy:<12} {v * 100:+.0f}%" for k, (sy, v) in enumerate(sc.head(MOM_TOP).items(), 1)), language=None)
         except Exception as e:
             st.error(f"Preview failed: {e}")
+    with st.expander("Monthly list: make or record by hand (if a day was missed)"):
+        with LOCK:
+            _c = db()
+            _days = [r[0] for r in _c.execute("SELECT DISTINCT day FROM fnod ORDER BY day DESC LIMIT 60").fetchall()]
+            _c.close()
+        if not _days:
+            st.caption("No stored days yet.")
+        else:
+            _dsel = st.selectbox("Day (stored days, newest first)", _days, index=0, key="mom_hand_day")
+            st.caption("First fill the missing days with 'Download missing 5-min history' below. "
+                       "A list already saved for a day is never changed.")
+            if st.button("Make the monthly list from this day's data", use_container_width=True, key="mom_hand_list"):
+                try:
+                    d0 = mom_make_list(_dsel, note="made by hand")
+                    st.success(f"Saved the list decided on {d0} (see the Monthly momentum tab).")
+                except Exception as e:
+                    st.error(f"Failed: {e}")
+            if st.button("Record entry / exit prices of this day", use_container_width=True, key="mom_hand_px"):
+                try:
+                    ok = mom_step(datetime.strptime(_dsel, "%Y-%m-%d"))
+                    st.info(("Done. " if ok else "Not done: ") + (live_state()["note"] or ""))
+                except Exception as e:
+                    st.error(f"Failed: {e}")
+            st.caption("Entry price = this day's 09:20 price for a list waiting for entry; exit price = this day's 09:20 price "
+                       "for a list that entered in an earlier month. Run it on the first trading day after the list, "
+                       "and on the first trading day of the next month.")
     with st.expander("Repair history (only if data is missing)"):
         dd = st.number_input("Days back (calendar)", 30, 1800, 30, step=30, help="Already saved days are skipped. Run after 15:30.")
         if st.button("Download missing 5-min history", disabled=_hs["running"]):
