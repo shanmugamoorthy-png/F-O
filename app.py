@@ -1038,10 +1038,10 @@ def live_loop():
                     left = live_close(now)                                  # retry every 3 min until every exit is saved
                     if not left or mnow >= 18 * 60:
                         ls["closed"] = d_s
-                if mnow >= 15 * 60 + 45 and ls["hist"] != d_s and CID and HAVE_TOKEN:
+                if mnow >= 15 * 60 + 50 and ls["hist"] != d_s and CID and HAVE_TOKEN:
                     ls["hist"] = d_s
                     fno_job(5)
-                if (mnow >= 15 * 60 + 50 and ls["hist"] == d_s and ls.get("mom") != d_s
+                if (mnow >= 15 * 60 + 55 and ls["hist"] == d_s and ls.get("mom") != d_s
                         and mnow - ls.get("mom_t", -99) >= 10 and mnow < 20 * 60):     # monthly momentum list
                     ls["mom_t"] = mnow
                     try:
@@ -1055,7 +1055,7 @@ def live_loop():
                     ls["swing_e"] = mnow
                     if swing_enter(now) == 0:
                         ls["swing_e_day"] = d_s
-                if (now.weekday() == 4 and mnow >= 15 * 60 + 50 and ls["hist"] == d_s and ls.get("swing") != d_s
+                if (now.weekday() == 4 and mnow >= 15 * 60 + 55 and ls["hist"] == d_s and ls.get("swing") != d_s
                         and mnow - ls.get("swing_t", -99) >= 10):                   # Friday: close last week's list, make the next
                     ls["swing_t"] = mnow
                     swing_exit(now)
@@ -1546,7 +1546,7 @@ def settings_tab():
         st.toast("Telegram alerts switched " + ("on" if new else "off"))
     st.caption("Telegram alerts are " + ("ON." if new else "OFF: trades are still recorded here, only the messages stop."))
     st.caption("Daily routine (automatic): 08:45 top up history and train; 10:20-14:40 scan; 15:31 close intraday trades; "
-               "15:45 save the day; Friday 15:50 close last week's list and make the new one. " + ("The Dhan token updates itself (PIN + TOTP). " if AUTO_TOKEN else "Keep DHAN_ACCESS_TOKEN fresh every morning. ") + (token_state()["msg"] or ""))
+               "15:50 save the day (F&O now trades to 15:45); Friday 15:55 close last week's list and make the new one. " + ("The Dhan token updates itself (PIN + TOTP). " if AUTO_TOKEN else "Keep DHAN_ACCESS_TOKEN fresh every morning. ") + (token_state()["msg"] or ""))
     b1, b2, b3 = st.columns(3)
     if b1.button("Send test Telegram", use_container_width=True):
         ok, info = send_telegram("Test from F&O price-model alerts: Telegram works.", force=True)
