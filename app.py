@@ -1,6 +1,5 @@
-"""F&O price-model alerts (paper only). Intraday: the NIFTY dashboard's price model on every F&O stock, Telegram alert at
-signal strength 1.7x+, exit 15:25. Weekly: market-neutral swing list (long top 10 / short bottom 10), Friday to Friday.
-Research tests were removed after review; a full research copy is kept separately."""
+"""F&O research (paper only): pattern finder, monthly momentum list, BTST and momentum tests.
+The daily intraday price model and the weekly swing list were removed."""
 import gc
 import os
 import sqlite3
@@ -303,23 +302,6 @@ def fno_job(days):
         h["running"] = False
 
 
-def fno_feats(C):
-    """The same 12 price features as the NIFTY model, for all days x bars 09:15+12..14:30 at once. C = days x 75 closes."""
-    from numpy.lib.stride_tricks import sliding_window_view as swv
-    ks = np.arange(12, 64)
-    dif = np.diff(C, axis=1, prepend=C[:, :1]) / C * 1e4
-    sw = swv(dif, 12, axis=1).std(axis=-1)
-    rmax, rmin = np.maximum.accumulate(C, axis=1), np.minimum.accumulate(C, axis=1)
-    lag = lambda a: np.concatenate([[0.0], a[:-1]])
-    pr, prr = lag((C[:, -1] / C[:, 0] - 1) * 1e4), lag((C.max(1) - C.min(1)) / C[:, 0] * 1e4)
-    gap = np.concatenate([[0.0], (C[1:, 0] / C[:-1, -1] - 1) * 1e4])
-    er = (C[:, :10].max(1) - C[:, :10].min(1)) / C[:, 0] * 1e4
-    sh = (C.shape[0], len(ks))
-    X = [(C[:, ks] / C[:, ks - n] - 1) * 1e4 for n in (1, 3, 6, 12)]
-    X += [(C[:, ks] / C[:, :1] - 1) * 1e4, (C[:, ks] - rmin[:, ks]) / (rmax[:, ks] - rmin[:, ks] + 1e-9), sw[:, ks - 11],
-          np.broadcast_to(er[:, None], sh), np.broadcast_to(5 * ks / 375, sh), np.broadcast_to(pr[:, None], sh),
-          np.broadcast_to(prr[:, None], sh), np.broadcast_to(gap[:, None], sh)]
-    return np.stack(X, -1), (C[:, -1:] / C[:, ks] - 1) * 1e4, (C[:, -1:] / C[:, ks + 1] - 1) * 1e4
 
 
 def sector_map():
@@ -501,96 +483,15 @@ PS_COST = 10.0           # bp round trip (intraday cash, as in the live review r
 PS_MIN_TR = 8            # a stock needs this many earlier out-of-sample trades to be ranked
 
 
-def _oos_trades(progress=lambda m: None):
-    """Every out-of-sample paper trade the live intraday model would have made: one model per stock, refitted each
-    year on earlier days only, same 1.7x rule, first signal of the day, held to the close."""
-    with LOCK:
-        c = db()
-        syms = [r[0] for r in c.execute("SELECT sym FROM fnod GROUP BY sym HAVING COUNT(*) >= 450 ORDER BY sym")]
-        c.close()
-    rec = []
-    for n_, sy in enumerate(syms):
-        if n_ % 5 == 0:
-            progress(f"Best-stock test: walk-forward on stock {n_ + 1}/{len(syms)} (takes a few minutes)")
-        with LOCK:
-            c = db()
-            rows = c.execute("SELECT day, b FROM fnod WHERE sym=? ORDER BY day", (sy,)).fetchall()
-            c.close()
-        C = np.array([np.frombuffer(r[1], np.float32) for r in rows], float)
-        C = np.take_along_axis(C, np.maximum.accumulate(np.where(np.isnan(C), 0, np.arange(75)), axis=1), axis=1)
-        ok = ~np.isnan(C[:, 0]) & (C.min(1) > 0)
-        C, days = C[ok], np.array([r[0] for r, o in zip(rows, ok) if o])
-        if len(C) < 450:
-            continue
-        X3, Y3, _ = fno_feats(C)
-        yrs = np.array([d[:4] for d in days])
-        for Y in sorted(set(yrs)):
-            tr, te = days < f"{Y}-01-01", yrs == Y
-            if tr.sum() < 250 or not te.any():
-                continue
-            Xt = X3[tr].reshape(-1, 12)
-            mu, sd = Xt.mean(0), Xt.std(0) + 1e-9
-            A = (Xt - mu) / sd
-            yv = Y3[tr].reshape(-1)
-            w = np.linalg.solve(A.T @ A + 0.1 * len(A) * np.eye(12), A.T @ (yv - yv.mean()))
-            thr = np.percentile(np.abs(A @ w), 90)
-            P = ((X3[te] - mu) / sd) @ w                                     # test days x 52 bars
-            R = np.abs(P) / thr
-            for di, d in zip(np.where(te)[0], days[te]):
-                hit = np.where(R[di - np.where(te)[0][0]] >= SIG_MIN)[0]
-                if len(hit):
-                    j = hit[0]
-                    sg_ = float(np.sign(P[di - np.where(te)[0][0], j]))
-                    rec.append((sy, d, Y, sg_ * float(Y3[di, j]), 12 + int(j), sg_))
-            del A, Xt
-        del C, X3, Y3
-        if n_ % 20 == 0:
-            gc.collect()
-    a = pd.DataFrame(rec, columns=["sym", "day", "yr", "bp", "k", "sg"])
-    a["net"] = a.bp - PS_COST
-    return a
 
 
 TOP_N = 20
 
 
-def top20_save(a):
-    """Rank stocks by ALL their out-of-sample results so far (8+ trades) and keep the top 20 as the tag list."""
-    g = a.groupby("sym").agg(n=("net", "size"), m=("net", "mean"))
-    g = g[g.n >= PS_MIN_TR].sort_values("m", ascending=False).head(TOP_N)
-    asof = datetime.now(IST).strftime("%Y-%m-%d")
-    with LOCK:
-        c = db()
-        c.execute("CREATE TABLE IF NOT EXISTS top20(asof TEXT, sym TEXT, rnk INTEGER, m REAL, n INTEGER)")
-        c.execute("DELETE FROM top20")
-        c.executemany("INSERT INTO top20 VALUES(?,?,?,?,?)", [(asof, sy, k, float(r.m), int(r.n))
-                                                             for k, (sy, r) in enumerate(g.iterrows(), 1)])
-        c.commit()
-        c.close()
-    live_state()["top20"], live_state()["top20_asof"] = set(g.index), asof
 
 
-def top20_load():
-    """(as-of day, set of symbols) of the saved list, or ("", set())."""
-    try:
-        with LOCK:
-            c = db()
-            rows = c.execute("SELECT asof, sym FROM top20").fetchall()
-            c.close()
-        return (rows[0][0] if rows else ""), {r[1] for r in rows}
-    except Exception:
-        return "", set()
 
 
-def top20_build():
-    ls = live_state()
-    ls["busy"] = "building the top-20 list..."
-    try:
-        top20_save(_oos_trades())
-        ls["note"] = "top-20 list rebuilt"
-    finally:
-        ls["busy"] = ""
-        gc.collect()
 
 
 # ======================= Weekly swing paper list (forward test of SWING v2) =======================
@@ -598,52 +499,6 @@ SW_K = 10          # stocks long and stocks short each week
 SW_MIN = 40        # need at least this many stocks with data on the decision day
 
 
-def swing_build(syms):
-    """Features for every stock-day (same as SWING v2) plus the target where the 5-day outcome is already known."""
-    F, FW, V, DY, SY, DC = [], [], [], [], [], []
-    for sy in syms:
-        with LOCK:
-            c = db()
-            rows = c.execute("SELECT day, b FROM fnod WHERE sym=? ORDER BY day", (sy,)).fetchall()
-            c.close()
-        days = np.array([r[0] for r in rows])
-        C = np.array([np.frombuffer(r[1], np.float32) for r in rows], float)
-        if not len(C):
-            continue
-        ix = np.where(np.isnan(C), 0, np.arange(75))
-        C = np.take_along_axis(C, np.maximum.accumulate(ix, axis=1), axis=1)
-        ok = ~np.isnan(C[:, 0]) & (C.min(1) > 0)
-        C, days = C[ok], days[ok]
-        n = len(days)
-        if n < 200:
-            continue
-        O, D = C[:, 0], C[:, -1]
-        sh = lambda a, k: np.concatenate([np.full(k, np.nan), a[:-k]])
-        dr = np.concatenate([[np.nan], D[1:] / D[:-1] - 1])
-        sD = pd.Series(D)
-        vs = pd.Series(dr).rolling(20).std().to_numpy()
-        mx, mn, ma = sD.rolling(20).max().to_numpy(), sD.rolling(20).min().to_numpy(), sD.rolling(20).mean().to_numpy()
-        v = np.maximum(vs, 1e-4)
-        feats = [(D / sh(D, k) - 1) / v for k in (1, 3, 5, 10, 20, 60)]
-        feats += [(sh(D, 20) / sh(D, 120) - 1) / v, (D - mn) / (mx - mn + 1e-9), (D / ma - 1) / v, (O / sh(D, 1) - 1) / v,
-                  (D / O - 1) / v, (C[:, -1] / C[:, -13] - 1) / v, np.log(v)]
-        fwd = np.full(n, np.nan)
-        fwd[:n - 5] = D[5:] / O[1:n - 4] - 1
-        dd = days.astype("datetime64[D]")
-        span = np.full(n, 99.0)
-        span[:n - 5] = (dd[5:] - dd[:-5]).astype(float)
-        X = np.stack(feats, 1)
-        okf = np.isfinite(vs) & (np.arange(n) >= 120) & np.isfinite(X).all(1)
-        F.append(np.clip(X[okf], -8, 8))
-        FW.append(np.where(span <= 11, fwd, np.nan)[okf])
-        V.append(v[okf])
-        DY.append(days[okf])
-        DC.append(D[okf])
-        SY.append(np.array([sy] * int(okf.sum()), dtype=object))
-    F, FW, V, DY, SY, DC = (np.concatenate(x) for x in (F, FW, V, DY, SY, DC))
-    F = (pd.DataFrame(F) - pd.DataFrame(F).groupby(DY).transform("mean")).to_numpy()
-    mk = pd.Series(FW).groupby(DY).transform("mean").to_numpy()
-    return F, np.clip((FW - mk) / V, -8, 8), DY, SY, DC
 
 
 BIG_SIGMA = 3.0    # a day's move counts as "big" when it is more than 3x the stock's normal daily move (std of the 20 days before)
@@ -724,117 +579,10 @@ def swing_db():
     _add_col("swingpaper", "tag")
 
 
-def swing_list(now, require_today=True):
-    """Rank every F&O stock with the SWING v2 model; long the top, short the bottom; save and send on Telegram."""
-    ls = live_state()
-    swing_db()
-    with LOCK:
-        c = db()
-        syms = [r[0] for r in c.execute("SELECT sym FROM fnod GROUP BY sym HAVING COUNT(*) >= 450 ORDER BY sym")]
-        c.close()
-    F, yx, DY, SY, DC = swing_build(syms)
-    d_last = str(np.unique(DY)[-1])
-    if require_today and d_last != now.strftime("%Y-%m-%d"):
-        ls["note"] = f"weekly list: today's data not stored yet (latest {d_last}), will retry"
-        return False
-    tr = np.isfinite(yx)
-    mu, sd = F[tr].mean(0), F[tr].std(0) + 1e-9
-    A = (F[tr] - mu) / sd
-    w = np.linalg.solve(A.T @ A + 0.1 * len(A) * np.eye(A.shape[1]), A.T @ (yx[tr] - yx[tr].mean()))
-    te = np.where(DY == d_last)[0]
-    if len(te) < SW_MIN:
-        ls["note"] = f"weekly list: only {len(te)} stocks have data for {d_last}"
-        return False
-    p = ((F[te] - mu) / sd) @ w
-    o = np.argsort(p)
-    longs, shorts = te[o[-SW_K:]][::-1], te[o[:SW_K]]
-    tags = {SY[g]: big_move_tag(daily_closes(SY[g], d_last), last=5) for g in list(longs) + list(shorts)}
-    with LOCK:
-        c = db()
-        for g, side in [(g, "BUY") for g in longs] + [(g, "SELL") for g in shorts]:
-            c.execute("INSERT OR IGNORE INTO swingpaper(wk_day, sym, side, ref, tag) VALUES(?,?,?,?,?)",
-                      (d_last, SY[g], side, float(DC[g]), tags[SY[g]]))
-        c.commit()
-        c.close()
-    nm = lambda g: SY[g] + (" ⚠" if tags[SY[g]] else "")
-    warn = "".join(f"\n⚠ {s_}: {t_}" for s_, t_ in tags.items() if t_)
-    send_telegram(f"WEEKLY PAPER LIST (data of {d_last}, {len(te)} stocks ranked)\nLONG: {', '.join(nm(g) for g in longs)}\n"
-                  f"SHORT: {', '.join(nm(g) for g in shorts)}{warn}\n"
-                  "Enter next trading morning 09:20, exit next Friday close. Paper only. Research, not advice.")
-    ls["note"] = f"weekly list saved for {d_last}"
-    return True
 
 
-def swing_enter(now):
-    """Next trading morning: record the 09:20 price as the entry of each listed stock. Returns how many are still waiting."""
-    swing_db()
-    d_s = now.strftime("%Y-%m-%d")
-    with LOCK:
-        c = db()
-        pend = c.execute("SELECT wk_day, sym FROM swingpaper WHERE entry IS NULL AND wk_day < ?", (d_s,)).fetchall()
-        c.close()
-    if not pend:
-        return 0
-    ls = live_state()
-    if not ls["ids"]:
-        ls["ids"] = fno_ids()
-    left = 0
-    for wk, sy in pend:
-        try:
-            arr = day_bars(ls["ids"][sy], now.date())
-            time.sleep(0.12)
-            if np.isnan(arr[0]):
-                left += 1
-                continue
-            with LOCK:
-                c = db()
-                c.execute("UPDATE swingpaper SET entry_day=?, entry=? WHERE wk_day=? AND sym=?", (d_s, float(arr[0]), wk, sy))
-                c.commit()
-                c.close()
-        except Exception as e:
-            left += 1
-            ls["note"] = f"swing entry error {sy}: {str(e)[:100]}"
-    return left
 
 
-def swing_exit(now):
-    """Friday after the close: exit last week's list at today's close and send the week's result."""
-    swing_db()
-    d_s = now.strftime("%Y-%m-%d")
-    ls = live_state()
-    with LOCK:
-        c = db()
-        op = c.execute("SELECT wk_day, sym, side, entry FROM swingpaper WHERE entry IS NOT NULL AND exit IS NULL AND wk_day < ?", (d_s,)).fetchall()
-        c.close()
-    if not op:
-        return
-    if not ls["ids"]:
-        ls["ids"] = fno_ids()
-    done = {}
-    for wk, sy, side, entry in op:
-        try:
-            with LOCK:
-                c = db()
-                r = c.execute("SELECT b FROM fnod WHERE sym=? AND day=?", (sy, d_s)).fetchone()
-                c.close()
-            arr = np.frombuffer(r[0], np.float32).astype(float) if r else day_bars(ls["ids"][sy], now.date())
-            ok = arr[~np.isnan(arr)]
-            if not len(ok):
-                continue
-            bp = (1 if side == "BUY" else -1) * (ok[-1] / entry - 1) * 1e4
-            with LOCK:
-                c = db()
-                c.execute("UPDATE swingpaper SET exit_day=?, exit=?, bp=? WHERE wk_day=? AND sym=?", (d_s, float(ok[-1]), float(bp), wk, sy))
-                c.commit()
-                c.close()
-            done.setdefault(wk, []).append((side, bp))
-        except Exception as e:
-            ls["note"] = f"swing exit error {sy}: {str(e)[:100]}"
-    for wk, lst in done.items():
-        lg = [b for s, b in lst if s == "BUY"]
-        sh_ = [b for s, b in lst if s == "SELL"]
-        send_telegram(f"WEEKLY PAPER RESULT (list of {wk}): per trade {np.mean([b for _, b in lst]):+.0f} bp; "
-                      f"long avg {np.mean(lg) if lg else 0:+.0f} bp ({len(lg)}), short avg {np.mean(sh_) if sh_ else 0:+.0f} bp ({len(sh_)}). Research, not advice.")
 
 
 # ======================= Live paper alerts =======================
@@ -848,59 +596,8 @@ def live_state():
             "last_scan": "", "thread": None, "busy": ""}
 
 
-def day_bars(sid, day):
-    """Today's 5-min closes of one stock, as an array of 75 (nan where missing)."""
-    body = {"securityId": sid, "exchangeSegment": "NSE_EQ", "instrument": "EQUITY", "interval": "5", "oi": False,
-            "fromDate": day.strftime("%Y-%m-%d"), "toDate": (day + timedelta(days=1)).strftime("%Y-%m-%d")}
-    j = hist_post(body, path="/charts/intraday")
-    j = j.get("data") or j
-    ts, cl = j.get("timestamp") or [], j.get("close") or []
-    arr = np.full(75, np.nan)
-    if ts:
-        off = 315532800 if datetime.fromtimestamp(ts[0], IST).year < 2020 else 0
-        for t_, v_ in zip(ts, cl):
-            x = datetime.fromtimestamp(t_ + off, IST)
-            k = (x.hour * 60 + x.minute - 555) // 5
-            if x.date() == day and 0 <= k < 75:
-                arr[k] = v_
-    return arr
 
 
-def live_fit():
-    """Train one model per stock on all stored history (same model as the backtest)."""
-    ls = live_state()
-    ls["busy"] = "training models..."
-    ids = fno_ids()
-    with LOCK:
-        c = db()
-        have = {r[0] for r in c.execute("SELECT sym FROM fnod GROUP BY sym HAVING COUNT(*) >= 450")}
-        c.close()
-    models = {}
-    for sy, sid in ids.items():
-        if sy not in have:
-            continue
-        with LOCK:
-            c = db()
-            rows = c.execute("SELECT day, b FROM fnod WHERE sym=? ORDER BY day", (sy,)).fetchall()
-            c.close()
-        C = np.array([np.frombuffer(r[1], np.float32) for r in rows], float)
-        C = np.take_along_axis(C, np.maximum.accumulate(np.where(np.isnan(C), 0, np.arange(75)), axis=1), axis=1)
-        ok = ~np.isnan(C[:, 0]) & (C.min(1) > 0)
-        C, days = C[ok], [r[0] for r, o in zip(rows, ok) if o]
-        if len(C) < 450:
-            continue
-        X3, Y3, _ = fno_feats(C)
-        Xt = X3.reshape(-1, 12)
-        mu, sd = Xt.mean(0), Xt.std(0) + 1e-9
-        A = (Xt - mu) / sd
-        yv = Y3.reshape(-1)
-        w = np.linalg.solve(A.T @ A + 0.1 * len(A) * np.eye(12), A.T @ (yv - yv.mean()))
-        models[sy] = dict(mu=mu, sd=sd, w=w, thr=float(np.percentile(np.abs(A @ w), 90)), prev=C[-1], prevday=days[-1], id=sid,
-                           dc=C[-30:, -1].copy())
-    ls["models"], ls["ids"] = models, ids
-    gc.collect()
-    ls["busy"] = ""
-    ls["note"] = f"{len(models)} stock models ready"
 
 
 def paper_db():
@@ -914,104 +611,8 @@ def paper_db():
     _add_col("fnopaper", "top20")
 
 
-def live_scan(now):
-    """Look at every stock's finished 5-min bars; the first confident moment of the day makes one paper trade + Telegram alert."""
-    ls = live_state()
-    day = now.date()
-    d_s = day.strftime("%Y-%m-%d")
-    kmax = (now.hour * 60 + now.minute - 555) // 5 - 1          # last FINISHED bar (the forming bar is ignored)
-    if kmax < 12:
-        return 0
-    paper_db()
-    with LOCK:
-        c = db()
-        done = {r[0] for r in c.execute("SELECT sym FROM fnopaper WHERE day=?", (d_s,))}
-        c.close()
-    n = 0
-    for sy, m in ls["models"].items():
-        if sy in done:
-            continue
-        try:
-            if (day - datetime.strptime(m["prevday"], "%Y-%m-%d").date()).days > 6:
-                continue                                          # yesterday missing: skip this stock today
-            arr = day_bars(m["id"], day)
-            time.sleep(0.12)
-            row = arr[:kmax + 1]
-            if np.isnan(row[0]):
-                continue
-            row = np.where(np.isnan(row), 0, row)
-            row = np.take_along_axis(row[None], np.maximum.accumulate(np.where(row == 0, 0, np.arange(len(row))))[None], axis=1)[0]
-            row = np.concatenate([row, np.full(75 - len(row), row[-1])])
-            X = fno_feats(np.stack([m["prev"], row]))[0][1]      # today's features for bars 12..63
-            top = min(kmax, 63) - 12
-            if top < 0:
-                continue
-            ratio = np.abs(((X[:top + 1] - m["mu"]) / m["sd"]) @ m["w"]) / m["thr"]
-            hit = np.where(ratio >= SIG_MIN)[0]
-            if not len(hit):
-                continue
-            j = int(hit[0])
-            k = j + 12
-            if k < kmax - 2:
-                continue                                          # signal was long ago (service started late): do not chase
-            side = "BUY" if (((X[j] - m["mu"]) / m["sd"]) @ m["w"]) > 0 else "SELL"
-            t_in = f"{(555 + 5 * k + 5) // 60:02d}:{(555 + 5 * k + 5) % 60:02d}"
-            tag = big_move_tag(m.get("dc", []), float(row[k]), last=1)
-            t20 = "yes" if sy in ls.get("top20", set()) else ""
-            with LOCK:
-                c = db()
-                c.execute("INSERT OR IGNORE INTO fnopaper(day,sym,t_in,side,entry,ratio,tag,top20) VALUES(?,?,?,?,?,?,?,?)",
-                          (d_s, sy, t_in, side, float(row[k]), float(ratio[j]), tag, t20))
-                c.commit()
-                c.close()
-            send_telegram(f"PAPER {side} {sy} at {t_in}, price {row[k]:,.2f}. Signal {ratio[j]:.1f}x"
-                          f"{' (STRONG)' if ratio[j] >= STRONG else ''}. Paper trade, exit about 15:25."
-                          + ("\n⭐ Top-20 stock (best past results of the model)" if t20 else "")
-                          + (f"\n⚠ {tag}: the model was not built for such days." if tag else "") + " Research, not advice.")
-            n += 1
-        except Exception as e:
-            ls["note"] = f"scan error {sy}: {str(e)[:100]}"
-            if "401" in str(e) or "DH-906" in str(e):
-                ls["note"] = "Dhan token rejected" + (" (automatic update will retry)" if AUTO_TOKEN else ": update DHAN_ACCESS_TOKEN in Render")
-                return n
-    ls["last_scan"] = f"{now:%H:%M} bar {kmax}, {n} new"
-    return n
 
 
-def live_close(now):
-    """After the close: record each paper trade's exit (15:25 bar) and send a one-line summary."""
-    paper_db()
-    d_s = now.strftime("%Y-%m-%d")
-    ls = live_state()
-    with LOCK:
-        c = db()
-        op = c.execute("SELECT sym, side, entry FROM fnopaper WHERE day=? AND exit IS NULL", (d_s,)).fetchall()
-        c.close()
-    bps = []
-    if not ls["ids"]:
-        ls["ids"] = fno_ids()
-    for sy, side, entry in op:
-        try:
-            arr = day_bars(ls["ids"][sy], now.date())
-            time.sleep(0.12)
-            ok = arr[~np.isnan(arr)]
-            if not len(ok):
-                ls["note"] = f"close: no bars for {sy}, will retry"
-                print("close: no bars", sy, flush=True)
-                continue
-            bp = (1 if side == "BUY" else -1) * (ok[-1] / entry - 1) * 1e4
-            with LOCK:
-                c = db()
-                c.execute("UPDATE fnopaper SET t_out=?, exit=?, bp=? WHERE day=? AND sym=?", ("15:25", float(ok[-1]), float(bp), d_s, sy))
-                c.commit()
-                c.close()
-            bps.append(bp)
-        except Exception as e:
-            ls["note"] = f"close error {sy}: {str(e)[:100]}"
-            print("close error", sy, e, flush=True)
-    if bps:
-        send_telegram(f"PAPER RESULTS today: {len(bps)} trades, average {np.mean(bps):+.1f} bp, best {max(bps):+.0f}, worst {min(bps):+.0f}. Research, not advice.")
-    return len(op) - len(bps)                                     # trades still open
 
 
 def live_loop():
@@ -1022,22 +623,11 @@ def live_loop():
             mnow, d_s = now.hour * 60 + now.minute, now.strftime("%Y-%m-%d")
             token_refresh()
             if now.weekday() < 5:
-                if ls["fit_day"] != d_s and mnow >= 525 and CID and HAVE_TOKEN:      # from 08:45: top up history, then train
+                if ls["fit_day"] != d_s and mnow >= 525 and CID and HAVE_TOKEN:      # from 08:45: top up the stored history
                     ls["fit_day"] = d_s
                     ls["busy"] = "topping up history..."
                     fno_job(10)
-                    live_fit()
-                    ls["top20_asof"], ls["top20"] = top20_load()
-                if ls["models"] and 555 + 5 * 13 <= mnow < 14 * 60 + 40 and ((mnow - 555) % 5 > 0 or now.second >= 25):
-                    kmax = (mnow - 555) // 5 - 1
-                    if kmax > ls["scanned"] or ls.get("scanned_day") != d_s:
-                        ls["scanned"], ls["scanned_day"] = kmax, d_s
-                        live_scan(now)
-                if mnow >= 15 * 60 + 31 and ls["closed"] != d_s and (mnow - ls.get("close_try", 0) >= 3):
-                    ls["close_try"] = mnow
-                    left = live_close(now)                                  # retry every 3 min until every exit is saved
-                    if not left or mnow >= 18 * 60:
-                        ls["closed"] = d_s
+                    ls["busy"] = ""
                 if mnow >= 15 * 60 + 50 and ls["hist"] != d_s and CID and HAVE_TOKEN:
                     ls["hist"] = d_s
                     fno_job(5)
@@ -1050,27 +640,6 @@ def live_loop():
                     except Exception as e:
                         ls["note"] = f"monthly list error: {str(e)[:120]}"
                         ls["mom"] = d_s
-                if (9 * 60 + 25 <= mnow < 11 * 60 and CID and HAVE_TOKEN and ls.get("swing_e_day") != d_s
-                        and mnow - ls.get("swing_e", -99) >= 5):                    # weekly list: record entry prices
-                    ls["swing_e"] = mnow
-                    if swing_enter(now) == 0:
-                        ls["swing_e_day"] = d_s
-                if (now.weekday() == 4 and mnow >= 15 * 60 + 55 and ls["hist"] == d_s and ls.get("swing") != d_s
-                        and mnow - ls.get("swing_t", -99) >= 10):                   # Friday: close last week's list, make the next
-                    ls["swing_t"] = mnow
-                    swing_exit(now)
-                    ls["models"] = {}                                       # not needed until Monday's 08:45 training: free memory
-                    gc.collect()
-                    if swing_list(now):
-                        ls["swing"] = d_s
-            asof = ls.get("top20_asof") or top20_load()[0]
-            ls["top20_asof"] = asof
-            quiet = now.weekday() >= 5 or mnow >= 18 * 60 + 30 or mnow < 8 * 60
-            if (quiet and (not asof or (now - datetime.strptime(asof, "%Y-%m-%d")).days >= 7)
-                    and not hist_state().get("an_running") and ls.get("top20_try") != d_s):
-                ls["top20_try"] = d_s                                     # at most one attempt a day
-                top20_build()                                             # weekly, outside market hours
-                ls["top20_asof"], ls["top20"] = top20_load()
         except Exception as e:
             ls["note"] = f"loop error: {str(e)[:120]}"
         time.sleep(20)
@@ -1086,7 +655,7 @@ def ensure_live():
 
 
 # ======================= Page =======================
-st.set_page_config(page_title="F&O price-model alerts", page_icon="📈", layout="wide")
+st.set_page_config(page_title="F&O research", page_icon="📈", layout="wide")
 _hs = hist_state()
 ensure_live()
 
@@ -1228,8 +797,8 @@ def read_table(sql, args=()):
         return pd.DataFrame()
 
 
-st.title("📈 F&O price-model alerts")
-st.caption("Paper trading only, no real orders. Intraday alerts on every F&O stock plus a weekly market-neutral swing list. Research, not advice.")
+st.title("📈 F&O research")
+st.caption("Paper trading only, no real orders. Pattern finder, monthly momentum list and tests. Research, not advice.")
 if not (CID and HAVE_TOKEN):
     st.error("Set DHAN_CLIENT_ID and DHAN_ACCESS_TOKEN in Render (Environment tab), then redeploy.")
 
@@ -1284,161 +853,7 @@ def _drop_n500d():
 
 
 _drop_n500d()
-tab1, tab2, tab4, tab5, tab6, tab7, tab3 = st.tabs(["Intraday alerts", "Weekly swing list", "Monthly momentum", "BTST losers", "Momentum test", "Pattern finder", "Settings & data"])
-
-
-@st.fragment
-def intraday_tab():
-    ls = live_state()
-    alive = ls["thread"] is not None and ls["thread"].is_alive()
-    st.caption(f"{'🟢 Worker running' if alive else '🔴 Worker stopped: reload this page'}  ·  {ls['note']} {ls['busy']}  ·  "
-               f"Last scan: {ls['last_scan'] or 'none yet'}  ·  signal at least {SIG_MIN}x, scans 10:20-14:40, exit 15:25")
-    t = read_table("SELECT * FROM fnopaper ORDER BY day DESC, t_in")
-    if t.empty:
-        st.info("No paper trades yet. Alerts start after 10:20 on a market day.")
-        return
-    if "top20" not in t:
-        t = t.assign(top20="")
-    dn = t[t.bp.notna()]
-    c1, c2, c3, c4, c5 = st.columns(5)
-    c1.metric("Closed trades", f"{len(dn)}")
-    c2.metric("Trading days", f"{dn.day.nunique()}")
-    c3.metric("Win rate", f"{(dn.bp > 0).mean() * 100:.0f}%" if len(dn) else "-")
-    c4.metric("Average per trade", f"{dn.bp.mean():+.1f} bp" if len(dn) else "-")
-    c5.metric("After 10 bp cost", f"{dn.bp.mean() - 10:+.1f} bp" if len(dn) else "-")
-    if len(dn):
-        bg = dn.tag.fillna("") != ""
-        st.caption(f"Normal trades: {int((~bg).sum())}, average {dn[~bg].bp.mean() if (~bg).any() else float('nan'):+.1f} bp  ·  "
-                   f"⚠ after a big move: {int(bg.sum())}, average {dn[bg].bp.mean() if bg.any() else float('nan'):+.1f} bp "
-                   f"(a move over {BIG_SIGMA:g}x the stock's normal daily move, e.g. results day)")
-        t2 = dn.top20.fillna("") == "yes"
-        asof = ls.get("top20_asof") or top20_load()[0]
-        st.caption(f"⭐ Top-20 stocks: {int(t2.sum())} trades" + (f", {(dn[t2].bp > 0).mean() * 100:.0f}% right, average "
-                   f"{dn[t2].bp.mean():+.1f} bp" if t2.any() else "") + f"  ·  other stocks: {int((~t2).sum())} trades"
-                   + (f", average {dn[~t2].bp.mean():+.1f} bp" if (~t2).any() else "")
-                   + f"  ·  list {'as of ' + asof if asof else 'not built yet (builds automatically after 18:30 or at the weekend)'}"
-                   ". Tag only: the alert rule is unchanged.")
-    days = list(dict.fromkeys(t.day))
-    dsel = st.selectbox("Day", days, index=0, key="i_day")
-    d = t[t.day == dsel].copy()
-    sm = sectors_cached()
-    tg = d.tag.fillna("")
-    show = pd.DataFrame({"Time": d.t_in, "Stock": d.sym + np.where(d.top20.fillna("") == "yes", " ⭐", "") + np.where(tg != "", " ⚠", ""), "Sector": d.sym.map(sm).fillna(""), "Side": d.side,
-                         "Entry": txt(d.entry, "{:,.2f}"), "Strength": txt(d.ratio, "{:.1f}x"), "Exit": txt(d.exit, "{:,.2f}", "open"),
-                         "Result (bp)": txt(d.bp, "{:+.1f}", "open"), "Note": tg.str.replace("after big move: ", "big move: ", regex=False)})
-    sty = (show.style
-           .map(_color_bp, subset=["Result (bp)"])
-           .map(lambda v: "color: #16a34a" if v == "BUY" else "color: #dc2626", subset=["Side"]))
-    st.dataframe(sty, hide_index=True, use_container_width=True)
-    if d.bp.notna().any():
-        st.caption(f"{dsel}: {int(d.bp.notna().sum())} closed, average {d.bp.mean():+.1f} bp, right {(d.bp.dropna() > 0).mean() * 100:.0f}%")
-    cc1, cc2 = st.columns([2, 3])
-    sym = cc1.selectbox("Candle chart", list(d.sym), key="i_sym")
-    tfn = cc2.radio("Timeframe", ["5 min", "15 min", "30 min"], horizontal=True, key="i_tf")
-    r = d[d.sym == sym].iloc[0]
-    try:
-        ids = ls["ids"] or ids_cached()
-        raw = range_5m(ids[sym], dsel, dsel)
-        if raw.empty:
-            st.caption("No candles returned for this day yet.")
-        else:
-            tf = TIMEFRAMES[tfn]
-            out = resample(raw, tf)
-            ent = datetime.strptime(f"{dsel} {r.t_in}", "%Y-%m-%d %H:%M") - timedelta(minutes=5)   # the bar that closed at the entry time
-            marks = [{"key": bar_key(ent, tf), "p": r.entry, "text": f"{r.side} {r.entry:,.2f}", "shape": "triangle-up" if r.side == "BUY" else "triangle-down"},
-                     {"key": out.key.iloc[-1], "p": r.exit, "text": f"EXIT {r.exit:,.2f}" if pd.notna(r.exit) else "", "shape": "square"}]
-            show_candles(out, marks, r.entry)
-            st.caption(f"{sym}: {r.side} at {r.t_in} ({r.entry:,.2f}), signal {r.ratio:.1f}x"
-                       + (f", exit 15:25 at {r.exit:,.2f} = {r.bp:+.1f} bp" if pd.notna(r.bp) else ", still open")
-                       + (f"  ·  ⚠ {r.tag}" if isinstance(r.tag, str) and r.tag else ""))
-    except Exception as e:
-        st.caption(f"Chart not available: {str(e)[:150]}")
-    with st.expander("History by day"):
-        if len(dn):
-            g = dn.groupby("day").agg(trades=("bp", "size"), right=("bp", lambda x: f"{(x > 0).mean() * 100:.0f}%"), avg_bp=("bp", "mean"),
-                                      best=("bp", "max"), worst=("bp", "min")).sort_index(ascending=False).reset_index()
-            st.dataframe(g.style.format({"avg_bp": "{:+.1f}", "best": "{:+.0f}", "worst": "{:+.0f}"}).map(_color_bp, subset=["avg_bp"]),
-                         hide_index=True, use_container_width=True)
-        st.download_button("Download all intraday paper trades (CSV)", t.to_csv(index=False), "intraday_paper.csv", "text/csv")
-
-
-@st.fragment
-def swing_tab():
-    st.caption("Every Friday after 15:50 the market-neutral model ranks all F&O stocks: long the top 10, short the bottom 10. "
-               "Entry next trading morning 09:20, exit the following Friday close. Telegram sends the list and the result.")
-    swing_db()
-    t = read_table("SELECT * FROM swingpaper ORDER BY wk_day DESC, side, sym")
-    if t.empty:
-        st.info("No weekly list yet. The first one is made on Friday after 15:50 (or use Settings & data > Make the weekly list now).")
-        return
-    dn = t[t.bp.notna()]
-    wk = dn.groupby("wk_day").bp.mean()
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Finished weeks", f"{len(wk)}")
-    c2.metric("Average per trade", f"{dn.bp.mean():+.1f} bp" if len(dn) else "-")
-    c3.metric("Weeks positive", f"{(wk > 0).mean() * 100:.0f}%" if len(wk) else "-")
-    c4.metric("After 10 bp cost", f"{dn.bp.mean() - 10:+.1f} bp" if len(dn) else "-")
-    weeks = list(dict.fromkeys(t.wk_day))
-    wsel = st.selectbox("List decided on", weeks, index=0, key="s_wk")
-    w = t[t.wk_day == wsel]
-    sm = sectors_cached()
-    cl, cs = st.columns(2)
-    for col, side, ttl in ((cl, "BUY", "Long (buy)"), (cs, "SELL", "Short (sell)")):
-        x = w[w.side == side]
-        show = pd.DataFrame({"Stock": x.sym + np.where(x.tag.fillna("") != "", " ⚠", ""), "Sector": x.sym.map(sm).fillna(""),
-                             "Entry": txt(x.entry, "{:,.2f}"),
-                             "Exit": txt(x.exit, "{:,.2f}"), "Result (bp)": txt(x.bp, "{:+.1f}")})
-        col.markdown(f"**{ttl}**")
-        col.dataframe(show.style.map(_color_bp, subset=["Result (bp)"]), hide_index=True, use_container_width=True)
-    for _, rr in w[w.tag.fillna("") != ""].iterrows():
-        st.caption(f"⚠ {rr.sym} ({'long' if rr.side == 'BUY' else 'short'}): {rr.tag}. The model only sees prices, not results or news.")
-    if w.bp.notna().any():
-        st.caption(f"Week of {wsel}: per trade {w.bp.mean():+.1f} bp (long {w[w.side == 'BUY'].bp.mean():+.1f}, short {w[w.side == 'SELL'].bp.mean():+.1f})")
-    elif w.entry.notna().any():
-        st.caption("Open: entered, exits at next Friday's close.")
-    else:
-        st.caption("Waiting for entry at the next trading morning 09:20.")
-    st.markdown("**Candle chart**")
-    w1, w2, w3 = st.columns([2, 4, 3])
-    sym = w1.selectbox("Stock", list(w.sym), key="s_sym", format_func=lambda s_: f"{s_} ({'long' if (w.side[w.sym == s_] == 'BUY').any() else 'short'})")
-    tfn = w2.radio("Timeframe", list(TIMEFRAMES), index=3, horizontal=True, key="s_tf")
-    back = w3.select_slider("Days before the decision", [5, 10, 20, 40, 60, 90], value=10, key="s_back")
-    r = w[w.sym == sym].iloc[0]
-    try:
-        ids = live_state()["ids"] or ids_cached()
-        d0 = datetime.strptime(wsel, "%Y-%m-%d").date() - timedelta(days=back)
-        d1 = datetime.strptime(r.exit_day, "%Y-%m-%d").date() if isinstance(r.exit_day, str) else datetime.now(IST).date()
-        raw = range_5m(ids[sym], d0.strftime("%Y-%m-%d"), d1.strftime("%Y-%m-%d"))
-        if raw.empty:
-            st.caption("No candles returned.")
-        else:
-            tf = TIMEFRAMES[tfn]
-            out = resample(raw, tf)
-            day_last = lambda ds: bar_key(raw[raw.dt.dt.strftime("%Y-%m-%d") == ds].dt.max(), tf) if (raw.dt.dt.strftime("%Y-%m-%d") == ds).any() else ""
-            day_first = lambda ds: bar_key(raw[raw.dt.dt.strftime("%Y-%m-%d") == ds].dt.min(), tf) if (raw.dt.dt.strftime("%Y-%m-%d") == ds).any() else ""
-            ent, ext = pd.to_numeric(r.entry, errors="coerce"), pd.to_numeric(r.exit, errors="coerce")
-            marks = [{"key": day_last(wsel), "p": r.ref, "text": "DECIDED", "shape": "circle"}]
-            if pd.notna(ent):
-                marks.append({"key": day_first(r.entry_day), "p": ent, "text": f"{r.side} {ent:,.2f}", "shape": "triangle-up" if r.side == "BUY" else "triangle-down"})
-            if pd.notna(ext):
-                marks.append({"key": day_last(r.exit_day), "p": ext, "text": f"EXIT {ext:,.2f}", "shape": "square"})
-            show_candles(out, marks, ent if pd.notna(ent) else None)
-            if pd.notna(ext):
-                st.caption(f"{sym}: {r.side} {ent:,.2f} on {r.entry_day}, exit {ext:,.2f} on {r.exit_day} = {r.bp:+.1f} bp")
-            elif pd.notna(ent):
-                now_bp = (1 if r.side == "BUY" else -1) * (out.c.iloc[-1] / ent - 1) * 1e4
-                st.caption(f"{sym}: {r.side} {ent:,.2f} on {r.entry_day}, open. Now {out.c.iloc[-1]:,.2f} = {now_bp:+.1f} bp so far")
-            else:
-                st.caption(f"{sym}: decided {wsel} at close {r.ref:,.2f}; entry at the next trading morning 09:20")
-    except Exception as e:
-        st.caption(f"Chart not available: {str(e)[:150]}")
-    with st.expander("History by week"):
-        if len(dn):
-            g = dn.groupby("wk_day").apply(lambda x: pd.Series({"trades": len(x), "per_trade_bp": x.bp.mean(),
-                                                                "long_bp": x[x.side == "BUY"].bp.mean(), "short_bp": x[x.side == "SELL"].bp.mean()}))
-            st.dataframe(g.sort_index(ascending=False).reset_index().style.format({"trades": "{:.0f}", "per_trade_bp": "{:+.1f}", "long_bp": "{:+.1f}", "short_bp": "{:+.1f}"})
-                         .map(_color_bp, subset=["per_trade_bp"]), hide_index=True, use_container_width=True)
-        st.download_button("Download all weekly paper trades (CSV)", t.to_csv(index=False), "weekly_paper.csv", "text/csv")
+tab4, tab5, tab6, tab7, tab3 = st.tabs(["Monthly momentum", "BTST losers", "Momentum test", "Pattern finder", "Settings & data"])
 
 
 @st.fragment
@@ -1539,31 +954,20 @@ def settings_tab():
         st.caption(f"Data check failed: {e}")
     cur = tg_on()
     new = st.toggle("Telegram alerts", value=cur, key="tg_switch",
-                    help="Off: no Telegram messages for intraday alerts, results, the weekly list or the monthly list. "
-                         "Paper trades are still recorded on this page. Token problems are always sent.")
+                    help="Off: no Telegram messages for the monthly list. "
+                         "The paper list is still recorded on this page. Token problems are always sent.")
     if new != cur:
         tg_set(new)
         st.toast("Telegram alerts switched " + ("on" if new else "off"))
-    st.caption("Telegram alerts are " + ("ON." if new else "OFF: trades are still recorded here, only the messages stop."))
-    st.caption("Daily routine (automatic): 08:45 top up history and train; 10:20-14:40 scan; 15:31 close intraday trades; "
-               "15:50 save the day (F&O now trades to 15:45); Friday 15:55 close last week's list and make the new one. " + ("The Dhan token updates itself (PIN + TOTP). " if AUTO_TOKEN else "Keep DHAN_ACCESS_TOKEN fresh every morning. ") + (token_state()["msg"] or ""))
-    b1, b2, b3 = st.columns(3)
-    if b1.button("Send test Telegram", use_container_width=True):
-        ok, info = send_telegram("Test from F&O price-model alerts: Telegram works.", force=True)
+    st.caption("Telegram alerts are " + ("ON." if new else "OFF: the list is still recorded here, only the messages stop."))
+    st.caption("Daily routine (automatic): 08:45 top up the stored history; 15:50 save the day (F&O now trades to 15:45); "
+               "15:55 on the last trading day of the month: make the monthly momentum list. " + ("The Dhan token updates itself (PIN + TOTP). " if AUTO_TOKEN else "Keep DHAN_ACCESS_TOKEN fresh every morning. ") + (token_state()["msg"] or ""))
+    if st.button("Send test Telegram", use_container_width=True):
+        ok, info = send_telegram("Test from F&O: Telegram works.", force=True)
         if ok:
             st.success("Test sent")
         else:
             st.error(f"Failed: {info}")
-    if b2.button("Close today's open intraday trades (after 15:30)", use_container_width=True):
-        left = live_close(datetime.now(IST).replace(tzinfo=None))
-        st.info(f"Done. Still open: {left}. {live_state()['note']}")
-    if b3.button("Make the weekly list now (latest stored day)", use_container_width=True):
-        with st.spinner("Ranking all stocks..."):
-            try:
-                ok = swing_list(datetime.now(IST).replace(tzinfo=None), require_today=False)
-                st.info(f"{'Saved' if ok else 'Not saved'}: {live_state()['note']}")
-            except Exception as e:
-                st.error(f"Failed: {e}")
     if st.button("Refresh Dhan token now", use_container_width=True,
                  help="Generates a new Dhan token (needs DHAN_PIN and DHAN_TOTP_SECRET in Render). Use it when downloads say Invalid Token."):
         token_state()["tried"] = 0.0
@@ -1950,10 +1354,6 @@ def pattern_tab():
 
 
 
-with tab1:
-    intraday_tab()
-with tab2:
-    swing_tab()
 with tab4:
     momentum_tab()
 with tab5:
