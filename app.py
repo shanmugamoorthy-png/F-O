@@ -142,8 +142,8 @@ def token_refresh(force=False):
             pass
     now = datetime.now(IST)
     age = time.time() - ts_["at"] if ts_["at"] else 1e9
-    morning = now.hour * 60 + now.minute >= 8 * 60 + 20 and datetime.fromtimestamp(ts_["at"] or 0, IST).date() < now.date()
-    due = force or age > 20 * 3600 or (morning and now.weekday() < 5)
+    morning = now.hour * 60 + now.minute >= 8 * 60 + 15 and datetime.fromtimestamp(ts_["at"] or 0, IST).date() < now.date()
+    due = force or age > 20 * 3600 or morning           # renewed every day from 08:15 (weekends too: a token lives 24 h)
     if not due or time.time() - ts_["tried"] < 600 or not CID:
         return
     ts_["tried"] = time.time()
