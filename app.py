@@ -246,13 +246,32 @@ def fno_job(days):
         today = now_.date()
         small = days <= 15                                      # daily top-up: fill every missing day, today too once the market is over
         lim = today + timedelta(days=1) if small and now_.hour * 60 + now_.minute >= 935 else today
-        a0, wins = today - timedelta(days=days), []
-        while a0 <= today:
-            wins.append((a0, min(a0 + timedelta(days=85), today + timedelta(days=1))))
-            a0 += timedelta(days=85)
-        h["total"], bad, n = len(ids) * len(wins), 0, 0
+        def _wins(back):
+            a0, out = today - timedelta(days=back), []
+            while a0 <= today:
+                out.append((a0, min(a0 + timedelta(days=85), today + timedelta(days=1))))
+                a0 += timedelta(days=85)
+            return out
+        wins = _wins(days)
+        # A stock newly added to F&O has little stored history, and the 12-1 momentum needs about 14 months of it. The daily
+        # top-up therefore also downloads the last ~14 months of any F&O stock with fewer than 300 stored days (tried again
+        # at most every 20 days, so a genuinely new listing is not requested every day).
+        need, wins_long = set(), _wins(430)
+        if small:
+            try:
+                with LOCK:
+                    c = db()
+                    c.execute("CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT, at REAL)")
+                    tried = {k[3:]: at for k, at in c.execute("SELECT k, at FROM kv WHERE k LIKE 'bf:%'")}
+                    c.close()
+                need = {sy for sy in ids if len(have.get(sy, ())) < 300 and time.time() - tried.get(sy, 0) > 20 * 86400}
+                if need:
+                    h["probe"].append(f"new / short-history stocks, downloading 14 months: {', '.join(sorted(need)[:12])}")
+            except Exception:
+                need = set()
+        h["total"], bad, n = sum(len(wins_long if sy in need else wins) for sy in ids), 0, 0
         for sy, sid in ids.items():
-            for a, b in wins:
+            for a, b in (wins_long if sy in need else wins):
                 n += 1
                 h["done"], h["msg"] = n, f"{n}/{h['total']} requests ({sy})"
                 wd = [x for x in (a + timedelta(days=k) for k in range((b - a).days)) if x.weekday() < 5 and x < lim]
@@ -295,6 +314,15 @@ def fno_job(days):
                         h["msg"] = "stopped: token problem or too many errors in a row"
                         return
                 time.sleep(0.3)
+            if sy in need:                                       # done without a token stop: do not try this stock again for 20 days
+                try:
+                    with LOCK:
+                        c = db()
+                        c.execute("INSERT OR REPLACE INTO kv VALUES(?, '1', ?)", ("bf:" + sy, time.time()))
+                        c.commit()
+                        c.close()
+                except Exception:
+                    pass
         h["msg"] = "finished"
     except Exception as e:
         h["msg"] = f"failed: {e}"
